@@ -1,6 +1,6 @@
 # DumpToolbox documentation
 
-These guides describe the current behaviour of each DumpToolbox function. Historical changes and regression notes are kept in the [changelog](../CHANGELOG.md).
+These guides describe the current behaviour of each DumpToolbox function. For changes by version, see the [changelog](../CHANGELOG.md).
 
 ## Recovery tools
 
@@ -10,6 +10,7 @@ These guides describe the current behaviour of each DumpToolbox function. Histor
 | Audio | [Recover CD-DA tracks from lossless audio or raw sources](AUDIO.md) |
 | SkeleTool | [Rebuild Redumper skeleton images](SKELETOOL.md) |
 | DIC | [Reconstruct images from DiscImageCreator evidence](DIC_RECOVERY.md) |
+| DIC C2 | [Reproduce supported C2 errors and keep a corrected copy](DIC_PLEXTOR_C2.md) |
 | IRD | [Rebuild and optionally encrypt PlayStation 3 ISOs](IRD_REBUILDER.md) |
 
 ## Conversion tools
@@ -28,5 +29,5 @@ These guides describe the current behaviour of each DumpToolbox function. Histor
 | --- | --- |
 | Other Tools | [Concatenate, HashCalc, Base64, Find-Ends and Sub2TXT](OTHER_TOOLS.md) |
 | Settings | [Saved inputs, catalogues, rules and reset behaviour](SETTINGS.md) |
-| Development | [Build, test, publish and project layout](DEVELOPMENT.md) |
+| Development | [Build, run and publish DumpToolbox](DEVELOPMENT.md) |
 | Disc Evidence | [Hidden developer evidence scanner](DISC_EVIDENCE.md) |

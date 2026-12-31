@@ -720,6 +720,8 @@ ORDER BY i.id";
                 if (sector is not (2048 or 2336 or 2352)) continue;
                 long sourceLength = new FileInfo(source).Length;
                 long start = checked((long)t.Index01Frames * sector);
+                start = await ResolveCatalogueTrackStartAsync(source, sector, start,
+                    t.Index00Frames is int index00 ? checked((long)index00 * sector) : null, ct).ConfigureAwait(false);
                 long end = sourceLength;
                 CueTrackAnalysis? nextSame = analysis.Tracks.Skip(i + 1).FirstOrDefault(x =>
                     x.FileName.Equals(t.FileName, StringComparison.OrdinalIgnoreCase));
@@ -757,6 +759,37 @@ ORDER BY i.id";
             kvp.Key,
             kvp.Value,
             cueHashes.TryGetValue(kvp.Key, out List<string>? hs) ? HashText(string.Join("|", hs.OrderBy(x => x))) : string.Empty)).ToArray();
+    }
+
+    internal static async Task<long> ResolveCatalogueTrackStartAsync(
+        string path, int sectorSize, long index01, long? index00, CancellationToken ct = default)
+    {
+        if (index00 is not long earlier || earlier < 0 || earlier >= index01 || sectorSize is not (2048 or 2352))
+            return index01;
+        await using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            4096, FileOptions.Asynchronous | FileOptions.RandomAccess);
+        if (await HasDescriptor(index01).ConfigureAwait(false) || !await HasDescriptor(earlier).ConfigureAwait(false))
+            return index01;
+        return earlier;
+
+        async Task<bool> HasDescriptor(long start)
+        {
+            long position = checked(start + 16L * sectorSize);
+            if (position < 0 || position > stream.Length - sectorSize) return false;
+            byte[] bytes = new byte[sectorSize];
+            stream.Position = position;
+            await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+            int payload = 0;
+            if (sectorSize == 2352)
+            {
+                if (!bytes.AsSpan(0, 12).SequenceEqual(new byte[] { 0,255,255,255,255,255,255,255,255,255,255,0 })) return false;
+                if (bytes[15] == 1) payload = 16;
+                else if (bytes[15] == 2 && (bytes[18] & 0x20) == 0) payload = 24;
+                else return false;
+            }
+            return (bytes[payload] == 1 && bytes[payload + 6] == 1 && bytes.AsSpan(payload + 1, 5).SequenceEqual("CD001"u8)) ||
+                (bytes[payload + 8] == 1 && bytes[payload + 14] == 1 && bytes.AsSpan(payload + 9, 5).SequenceEqual("CDROM"u8));
+        }
     }
 
     private static IEnumerable<string> ExtractCueReferencedFiles(IEnumerable<string> lines, string cueDir)

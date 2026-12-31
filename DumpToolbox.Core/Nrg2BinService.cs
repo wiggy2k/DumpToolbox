@@ -71,6 +71,9 @@ public sealed record Nrg2BinResult(
 /// </summary>
 public sealed class Nrg2BinService
 {
+    /// <summary>Reports the validated layout before the descriptor stream closes.</summary>
+    public Action<Nrg2BinInspection>? InspectionCompleted { get; init; }
+
     private const int RawSectorSize = 2352;
     private const int SubchannelBytes = 96;
     private const int RawWithSubSectorSize = RawSectorSize + SubchannelBytes;
@@ -79,7 +82,8 @@ public sealed class Nrg2BinService
     private const int StandardAudioPregapSectors = 150;
     private const int MixedModeScrambledDataPregapSectors = 75;
 
-    public async Task<Nrg2BinInspection> AnalyzeAsync(string inputPath, CancellationToken cancellationToken = default)
+    public async Task<Nrg2BinInspection> AnalyzeAsync(string inputPath, CancellationToken cancellationToken = default,
+        bool removeFirstTrackGap = true)
     {
         if (string.IsNullOrWhiteSpace(inputPath))
             throw new ArgumentException("Choose an NRG image.", nameof(inputPath));
@@ -136,7 +140,7 @@ public sealed class Nrg2BinService
             if (geometry.Id is "DAOX" or "DAOI")
             {
                 modeNames.Add("DAO");
-                sessionTracks = ParseDaoTracks(geometry, cueLbas, chainOffset, warnings, sessionNumber, outputCursor);
+                sessionTracks = ParseDaoTracks(geometry, cueLbas, chainOffset, warnings, sessionNumber, outputCursor, removeFirstTrackGap);
             }
             else
             {
@@ -193,7 +197,7 @@ public sealed class Nrg2BinService
             throw new InvalidDataException("The NRG track layout produces no output sectors.");
 
         string recordingMode = string.Join("/", modeNames.Distinct(StringComparer.OrdinalIgnoreCase));
-        return new Nrg2BinInspection(
+        var inspection = new Nrg2BinInspection(
             inputPath,
             version,
             footerId,
@@ -208,6 +212,8 @@ public sealed class Nrg2BinService
             isDvd,
             mediaTypeValue,
             warnings);
+        InspectionCompleted?.Invoke(inspection);
+        return inspection;
     }
 
     public async Task<Nrg2BinResult> ConvertAsync(
@@ -217,9 +223,10 @@ public sealed class Nrg2BinService
         bool saveSubchannel = false,
         IProgress<Nrg2BinProgress>? progress = null,
         IProgress<string>? activity = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool removeFirstTrackGap = true)
     {
-        Nrg2BinInspection inspection = await AnalyzeAsync(inputPath, cancellationToken);
+        Nrg2BinInspection inspection = await AnalyzeAsync(inputPath, cancellationToken, removeFirstTrackGap);
         outputBinPath = Path.GetFullPath(outputBinPath);
         if (inspection.IsDvd)
         {
@@ -488,7 +495,7 @@ public sealed class Nrg2BinService
     }
 
     private static List<NrgTrackInspection> ParseDaoTracks(Chunk chunk, Dictionary<(int Track, int Index), int> cueLbas,
-        long dataEndOffset, List<string> warnings, int sessionNumber, long outputStart)
+        long dataEndOffset, List<string> warnings, int sessionNumber, long outputStart, bool removeFirstTrackGap)
     {
         bool v2 = chunk.Id == "DAOX";
         ReadOnlySpan<byte> p = chunk.Payload;
@@ -560,7 +567,7 @@ public sealed class Nrg2BinService
         if (rebuildLongMixedModePregap)
         {
             warnings.Add(
-                "Nero DAO mixed-mode correction: omitted the stored first-track lead-in and rebuilt Track 02's 00:03:00 pregap as 75 scrambled data sectors followed by 150 stored audio sectors.");
+                "Nero DAO mixed-mode correction: rebuilt Track 02's 00:03:00 pregap as 75 scrambled data sectors followed by 150 stored audio sectors.");
         }
 
         foreach (ParsedTrack t in temp.OrderBy(t => t.Number))
@@ -571,13 +578,14 @@ public sealed class Nrg2BinService
             long pregap = t.PregapSectors;
             long syntheticScrambledPregap = 0;
 
-            if (rebuildLongMixedModePregap && t.Number == firstTrack)
+            if (removeFirstTrackGap && sessionNumber == 1 && t.Number == 1 && t.Kind != NrgTrackKind.Audio && pregap > 0)
             {
                 long skippedBytes = checked(t.PregapSectors * t.SectorSize);
                 sourceOffset = checked(sourceOffset + skippedBytes);
                 sourceBytes = checked(sourceBytes - skippedBytes);
                 sectorCount = checked(sectorCount - t.PregapSectors);
                 pregap = 0;
+                warnings.Add($"Removed {t.PregapSectors:N0} stored pregap sector(s) from the first data track; BIN starts at INDEX 01.");
             }
             else if (rebuildLongMixedModePregap && t.Number == firstTrack + 1)
             {

@@ -49,6 +49,8 @@ public sealed partial class Iso2BinService
                     throw new InvalidOperationException($"CUE line {lineIndex + 1}: TRACK appears before any FILE entry.");
 
                 int number = int.Parse(trackMatch.Groups["number"].Value);
+                if(number is <1 or >99 || tracks.Count>0&&number!=tracks[^1].Number+1)
+                    throw new InvalidOperationException("CUE track numbers must be unique, ascending and consecutive within 01–99.");
                 string type = trackMatch.Groups["type"].Value.ToUpperInvariant();
                 CueTrackKind kind = ParseTrackKind(type);
                 if (currentFile.OriginalType == "WAVE" && kind != CueTrackKind.Audio)
@@ -69,7 +71,11 @@ public sealed partial class Iso2BinService
                 int indexNumber = int.Parse(indexMatch.Groups["number"].Value);
                 string time = indexMatch.Groups["time"].Value;
                 currentTrack.Indexes.Add(new CueIndex(indexNumber, ParseCueTime(time), time, lineIndex));
+                continue;
             }
+            var gap=Regex.Match(line,@"^\s*(PREGAP|POSTGAP)\s+(\S+)\s*$",RegexOptions.IgnoreCase);
+            if(gap.Success){if(currentTrack is null)throw new InvalidOperationException("CUE gap appears before a track.");int frames=ParseCueTime(gap.Groups[2].Value);if(gap.Groups[1].Value.Equals("PREGAP",StringComparison.OrdinalIgnoreCase))currentTrack.PregapFrames=frames;else currentTrack.PostgapFrames=frames;continue;}
+            if(Regex.IsMatch(line,@"^\s*(FILE|TRACK|INDEX|PREGAP|POSTGAP)\b",RegexOptions.IgnoreCase))throw new InvalidOperationException($"Malformed CUE directive at line {lineIndex+1}.");
         }
 
         if (files.Count == 0)
@@ -88,6 +94,9 @@ public sealed partial class Iso2BinService
                     throw new InvalidOperationException($"Track {track.Number:00} has no INDEX entry.");
                 if (!track.Indexes.Any(i => i.Number == 1))
                     throw new InvalidOperationException($"Track {track.Number:00} has no INDEX 01 entry.");
+                if(track.Indexes.Any(i=>i.Number is <0 or >99)||track.Indexes.Select(i=>i.Number).Distinct().Count()!=track.Indexes.Count||
+                   track.Indexes.Zip(track.Indexes.Skip(1)).Any(p=>p.First.Number>=p.Second.Number||p.First.Frame>p.Second.Frame))
+                    throw new InvalidOperationException($"Track {track.Number:00} has duplicate or unordered INDEX entries.");
             }
 
             for (int i = 1; i < file.Tracks.Count; i++)
@@ -101,12 +110,13 @@ public sealed partial class Iso2BinService
         return new CueSheet(fullCue, lines, files, tracks);
     }
 
-    private static async Task<CueLayout> BuildCueLayoutAsync(CueSheet sheet, CancellationToken cancellationToken)
+    private static async Task<CueLayout> BuildCueLayoutAsync(CueSheet sheet, CancellationToken cancellationToken, bool ignoreAudio=false)
     {
         var result = new List<CueTrackInspection>(sheet.Tracks.Count);
         long totalSectors = 0;
         long inputBytes = 0;
         string cueDirectory = Path.GetDirectoryName(sheet.CuePath) ?? Directory.GetCurrentDirectory();
+        bool unknownAudioLength=false;
 
         foreach (CueFileEntry file in sheet.Files)
         {
@@ -115,6 +125,7 @@ public sealed partial class Iso2BinService
                 .Replace('\\', Path.DirectorySeparatorChar)
                 .Replace('/', Path.DirectorySeparatorChar);
             file.FullPath = Path.GetFullPath(Path.Combine(cueDirectory, cueStyleName));
+            if(ignoreAudio&&file.Tracks.All(t=>t.Kind==CueTrackKind.Audio)&&!File.Exists(file.FullPath)){unknownAudioLength=true;file.OutputStartFrame=totalSectors;continue;}
             if (!File.Exists(file.FullPath))
                 throw new FileNotFoundException($"CUE source file '{file.OriginalName}' was not found.", file.FullPath);
 
@@ -173,6 +184,9 @@ public sealed partial class Iso2BinService
                 }
 
                 int sourceSectorSize = SectorSize(track.Kind);
+                if(unknownAudioLength&&sourceSectorSize==CookedSectorSize)throw new InvalidOperationException("Cooked data after a missing audio file has unknown disc addressing. Supply that file to validate its layout.");
+                if(sectorCount<=0||track.Indexes.Any(index=>index.Frame<boundaryFrame||index.Frame>=boundaryFrame+sectorCount))
+                    throw new InvalidOperationException($"Track {track.Number:00} has an empty range or INDEX outside its source range.");
                 long sourceBytes = checked(sectorCount * sourceSectorSize);
                 if (localSourceBytes + sourceBytes > file.PayloadLength)
                 {
@@ -213,7 +227,7 @@ public sealed partial class Iso2BinService
         return new CueLayout(result, inputBytes, totalSectors);
     }
 
-    private static string GenerateOutputCue(CueSheet sheet, string outputFileName)
+    private static string GenerateOutputCue(CueSheet sheet, string outputFileName, CueLayout? selectedLayout=null)
     {
         var output = new StringBuilder();
         var trackByLine = sheet.Tracks.ToDictionary(t => t.TrackLineIndex);
@@ -221,6 +235,9 @@ public sealed partial class Iso2BinService
             .SelectMany(t => t.Indexes.Select(index => (Track: t, Index: index)))
             .ToDictionary(x => x.Index.LineIndex);
         bool wroteFile = false;
+        bool include=true;int selectedNumber=0;long selectedStart=0;
+        var selected=selectedLayout?.Tracks.ToDictionary(t=>t.Number);
+        var starts=new Dictionary<int,long>();if(selectedLayout is not null)foreach(var t in selectedLayout.Tracks){starts[t.Number]=selectedStart;selectedStart+=t.SectorCount;}
 
         for (int lineIndex = 0; lineIndex < sheet.OriginalLines.Length; lineIndex++)
         {
@@ -241,11 +258,12 @@ public sealed partial class Iso2BinService
             Match trackMatch = TrackRegex.Match(originalLine);
             if (trackMatch.Success && trackByLine.TryGetValue(lineIndex, out CueTrack? track))
             {
+                include=selected is null||selected.ContainsKey(track.Number);if(!include)continue;
                 string indent = trackMatch.Groups["indent"].Value;
                 string rest = trackMatch.Groups["rest"].Value;
                 output.Append(indent)
                     .Append("TRACK ")
-                    .Append(track.Number.ToString("00"))
+                    .Append((selected is null?track.Number:++selectedNumber).ToString("00"))
                     .Append(' ')
                     .Append(OutputTrackType(track.Kind))
                     .Append(rest)
@@ -255,11 +273,13 @@ public sealed partial class Iso2BinService
 
             if (IndexRegex.IsMatch(originalLine) && indexByLine.TryGetValue(lineIndex, out var indexed))
             {
+                if(!include)continue;
                 int whitespace = 0;
                 while (whitespace < originalLine.Length && char.IsWhiteSpace(originalLine[whitespace]))
                     whitespace++;
                 string indent = originalLine[..whitespace];
                 long absoluteFrame = checked(indexed.Track.File.OutputStartFrame + indexed.Index.Frame);
+                if(selected is not null){var t=selected[indexed.Track.Number];absoluteFrame=starts[t.Number]+indexed.Index.Frame-(t.StartFrame-indexed.Track.File.OutputStartFrame);}
                 output.Append(indent)
                     .Append("INDEX ")
                     .Append(indexed.Index.Number.ToString("00"))
@@ -269,7 +289,7 @@ public sealed partial class Iso2BinService
                 continue;
             }
 
-            output.AppendLine(originalLine);
+            if(include)output.AppendLine(originalLine);
         }
 
         return output.ToString();

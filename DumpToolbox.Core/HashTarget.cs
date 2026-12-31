@@ -8,6 +8,8 @@ public sealed record HashTarget(
     string? OutputFileName = null,
     string? Sha1 = null)
 {
+    public IsoPvdDateEvidence? PvdDates { get; init; }
+
     public string Crc32Hex => Crc32.ToString("x8");
     public string? NormalizedMd5 => string.IsNullOrWhiteSpace(Md5)
         ? null

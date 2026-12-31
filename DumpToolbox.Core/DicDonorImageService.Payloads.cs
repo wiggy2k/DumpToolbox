@@ -190,11 +190,8 @@ public sealed partial class DicDonorImageService
         if (!TryGetTargetTildeFamily(entry, out string targetParent, out string familyKey, out _, out string extension))
             return null;
 
-        // A short-name collision family must not be split by recording timestamp.
-        // Real mastering runs can assign adjacent family members timestamps a second
-        // apart (for example UBI_LO~1.BMP / UBI_LO~2.BMP), while the donor still
-        // preserves their definitive directory-record order. Family identity is
-        // therefore parent + projected stem + extension + exact size + flags.
+        // Adjacent short names can have different timestamps. Group by parent, projected stem, extension,
+        // exact size and flags to preserve donor record order.
         SkeletonContentEntry[] targetFamily = required
             .Where(target => target.DataLength == entry.DataLength && PayloadFileFlagsMatch(entry.IsoFileFlags, target.IsoFileFlags))
             .Select(target => (Target: target, Ok: TryGetTargetTildeFamily(target, out string parent, out string key, out int index, out string ext), Parent: parent, Key: key, Index: index, Ext: ext))
@@ -252,7 +249,7 @@ public sealed partial class DicDonorImageService
         // Where both sides preserve ISO9660 recording times, use the exact timestamp
         // inside the proven alias family. If several family members share one timestamp,
         // retain filesystem order only within that timestamp bucket. This handles pairs
-        // such as UBI_LO~1/~2 where the members are one second apart without letting the
+        // where the members are one second apart without letting the
         // timestamp split the family itself.
         bool allRemainingSourcesHaveTimestamps = sourceFamily
             .Select((source, index) => (source, index))
@@ -429,10 +426,14 @@ public sealed partial class DicDonorImageService
             }
 
             File.Move(temp, destinationPath, true);
+            if (file.RecordingTime is DateTimeOffset recordingTime)
+                File.SetLastWriteTimeUtc(destinationPath, recordingTime.UtcDateTime);
         }
-        catch
+        catch (Exception ex)
         {
             try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            if (ex is UnauthorizedAccessException)
+                throw new IOException($"Could not extract '{file.Path}' to '{destinationPath}': the host path is unavailable or conflicts with a directory.", ex);
             throw;
         }
     }

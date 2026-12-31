@@ -53,14 +53,39 @@ public sealed partial class SkeletonResurrectionService
 
         await using var reader = await SkeletonImageReader.OpenAsync(prepared.Path, cancellationToken);
         IsoTree isoTree = await ReadIsoTreeAsync(reader, cancellationToken);
+        long imageEndLba = checked((long)reader.BaseLba + reader.SectorCount);
+        var inspectionWarnings = new List<string>();
+        if (isoTree.VolumeSpaceSize > reader.SectorCount)
+        {
+            inspectionWarnings.Add(
+                $"The filesystem declares {isoTree.VolumeSpaceSize:N0} sectors, but the skeleton contains only {reader.SectorCount:N0}. " +
+                "The image may be incomplete; loading it does not establish that all declared data is available.");
+        }
+        int filesOutsideImage = isoTree.Files.Count(file => file.LogicalExtents.Any(extent =>
+            extent.Length > 0 && (extent.Lba < reader.BaseLba ||
+                (long)extent.Lba + DivideRoundUp(extent.Length, CookedSectorSize) > imageEndLba)));
+        if (filesOutsideImage > 0)
+        {
+            inspectionWarnings.Add(
+                $"{filesOutsideImage:N0} file record(s) extend partly or wholly outside the skeleton. " +
+                "Their original directory records are preserved; missing bytes are not supplied or invented by this import.");
+        }
 
         var byPath = new Dictionary<string, EntryBuilder>(StringComparer.OrdinalIgnoreCase);
+        var nativePaths = isoTree.Files.Select(f => NormalizeIsoPath(f.Path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (IsoFileExtent file in isoTree.Files)
         {
             string path = NormalizeIsoPath(file.Path);
+            string originalPath = path;
+            if ((file.Flags & 0x04) != 0)
+            {
+                path += $" [associated LBA {file.Lba}]";
+                while (nativePaths.Contains(path) || byPath.ContainsKey(path)) path += " [record]";
+            }
             if (!byPath.TryGetValue(path, out EntryBuilder? current))
             {
-                byPath[path] = new EntryBuilder(path, file.Lba, file.Length, SkeletonSpecialKind.None, true);
+                byPath[path] = new EntryBuilder(path, file.Lba, file.Length, SkeletonSpecialKind.None, true)
+                    { IsoOriginalPath = originalPath, IsoFileFlags = file.Flags };
             }
             else
             {
@@ -73,11 +98,30 @@ public sealed partial class SkeletonResurrectionService
             }
         }
 
-        var isoPaths = byPath.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var isoPaths = nativePaths;
+        var associatedFamilies = byPath.Values.GroupBy(e => e.IsoOriginalPath!, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Any(e => (e.IsoFileFlags & 4) != 0)).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
+        var familyHashes = manifest.GroupBy(m => ResolveManifestPath(m.Path, isoPaths), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(m => m.Sha1).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), StringComparer.OrdinalIgnoreCase);
         var unmapped = new List<EntryBuilder>();
         foreach (HashManifestEntry item in manifest)
         {
             string manifestPath = ResolveManifestPath(item.Path, isoPaths);
+
+            if (associatedFamilies.TryGetValue(manifestPath, out var family))
+            {
+                string[] hashes = familyHashes[manifestPath];
+                foreach (var member in family)
+                {
+                    member.Sha1 = member.DataLength == 0 ? hashes.FirstOrDefault(h => h.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase)) :
+                        hashes.FirstOrDefault(h => !h.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase));
+                    member.RedumperSha1Candidates = hashes;
+                    member.ManifestPath = item.Path;
+                }
+                if (!inspectionWarnings.Any(w => w.StartsWith($"Associated file '{manifestPath}' ", StringComparison.Ordinal)))
+                    inspectionWarnings.Add($"Associated file '{manifestPath}' has {family.Length:N0} physical record(s) and {hashes.Length:N0} distinct native hash candidate(s). Records remain separate; matched source lengths and SHA-1 determine their hashes, independent of manifest order.");
+                continue;
+            }
 
             // Prefer an exact ISO filename match first. Only treat a trailing .XA as
             // redumper's alternate Form2 hash when no real file with that name exists.
@@ -121,7 +165,24 @@ public sealed partial class SkeletonResurrectionService
                 if (!byPath.TryGetValue(gapKey, out EntryBuilder? gapTarget))
                 {
                     long absoluteGapLba = checked((long)reader.BaseLba + relativeGapLba);
-                    long imageEndLba = checked((long)reader.BaseLba + reader.SectorCount);
+                    // Redumper can hash an area-map gap beyond physical EOF as
+                    // the empty stream when declared extents exceed the image.
+                    // Preserve that manifest evidence without creating a region
+                    // to read/write outside the image. Nonempty hashes still fail.
+                    if (absoluteGapLba >= imageEndLba &&
+                        item.Sha1.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase))
+                    {
+                        unmapped.Add(new EntryBuilder(manifestPath, 0, 0,
+                            SkeletonSpecialKind.UnmappedHashEntry, false)
+                        {
+                            Sha1 = item.Sha1,
+                            ManifestPath = item.Path
+                        });
+                        inspectionWarnings.Add(
+                            $"Manifest entry '{manifestPath}' has the empty-data SHA-1 and starts at LBA {absoluteGapLba:N0}, " +
+                            $"at or beyond the skeleton end ({imageEndLba:N0}). It is retained as an unused hash entry; no gap data will be rebuilt there.");
+                        continue;
+                    }
                     if (absoluteGapLba < reader.BaseLba ||
                         absoluteGapLba >= imageEndLba ||
                         absoluteGapLba > uint.MaxValue)
@@ -176,9 +237,16 @@ public sealed partial class SkeletonResurrectionService
         var entries = byPath.Values
             .Concat(unmapped)
             .Select(b => b.ToEntry())
+            .Select(entry => BoundRedumperFileToImage(entry, reader.BaseLba, reader.SectorCount))
             .OrderBy(e => e.SpecialKind == SkeletonSpecialKind.None ? 0 : 1)
             .ThenBy(e => e.Path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        foreach (SkeletonContentEntry entry in entries.Where(entry => entry.CanRestore && entry.IsoDeclaredDataLength is not null))
+        {
+            inspectionWarnings.Add(
+                $"'{entry.Path}' declares {entry.IsoDeclaredDataLength:N0} bytes, but only {entry.DataLength:N0} fit in this image. " +
+                "Only that stored prefix will be matched and restored, using its manifest SHA-1. The original directory length is unchanged; a complete-image target hash match is required.");
+        }
         IReadOnlyList<string> filesMissingFromHashManifest = FindFilesMissingFromHashManifest(
             entries
                 .Where(entry =>
@@ -298,6 +366,7 @@ public sealed partial class SkeletonResurrectionService
             SkeletonInputFormat = prepared.Format,
             FilesMissingFromHashManifest = filesMissingFromHashManifest,
             EmptyFilesWithInferredSha1 = emptyFilesWithInferredSha1,
+            InspectionWarnings = inspectionWarnings,
             NeroSystemAreaRecovery = neroSystemAreaRecovery,
             KnownSystemAreaRecovery = knownSystemAreaRecovery,
             NeroNriWarnings = neroNriWarnings,

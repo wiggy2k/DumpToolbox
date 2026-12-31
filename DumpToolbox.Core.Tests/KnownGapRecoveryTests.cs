@@ -215,8 +215,10 @@ public sealed class KnownGapRecoveryTests
         }
     }
 
-    [Fact]
-    public async Task RedumperZeroFill55AndInvalidSectorGapIsGeneratedAndRestoredExactly()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RedumperZeroFill55AndInvalidSectorGapIsGeneratedAndRestoredExactly(bool suppliedGapSource)
     {
         const int imageSectors = 26;
         const int volumeSectors = 22;
@@ -284,9 +286,18 @@ public sealed class KnownGapRecoveryTests
             Assert.Equal(1, evidence.NonZeroRwFrames);
             Assert.Empty(inspection.SubchannelEvidenceWarnings);
 
+            var matches = new Dictionary<string, SkeletonSourceMatch>();
+            if (suppliedGapSource)
+            {
+                string source = Path.Combine(root, "matched-gap.bin");
+                await File.WriteAllBytesAsync(source, logicalHashStream);
+                var entry = inspection.Entries.Single(e => e.Path == recovery.Path);
+                matches[entry.Path] = new SkeletonSourceMatch(entry, source, gapSha1, false,
+                    SourceLength: logicalHashStream.Length);
+            }
             SkeletonResurrectionResult result = await service.ResurrectAsync(
                 inspection,
-                new Dictionary<string, SkeletonSourceMatch>(),
+                matches,
                 outputPath,
                 allowMissing: false);
 
@@ -297,6 +308,37 @@ public sealed class KnownGapRecoveryTests
         {
             try { Directory.Delete(root, recursive: true); } catch { }
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MatchedMixedGapRetainsNativeFill55WhileOrdinaryFillDataKeepsCanonicalFields(bool generatedSector)
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"dumptoolbox-mixed-gap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var cooked = BuildMinimalIso(24, 22, 20);
+            cooked.AsSpan(22 * 2048, 2048).Fill(0xA5);
+            cooked.AsSpan(23 * 2048, 2048).Fill(0x55);
+            var expected = ToRawMode1(cooked);
+            if (generatedSector) expected.AsSpan(23 * 2352 + 16, 2336).Fill(0x55);
+            var skeleton = expected.ToArray();
+            EraseRedumperMode1Payload(skeleton, 22); EraseRedumperMode1Payload(skeleton, 23);
+            string skeletonPath = Path.Combine(root, "disc.skeleton"), hashPath = Path.Combine(root, "disc.hash"),
+                sourcePath = Path.Combine(root, "gap.bin"), outputPath = Path.Combine(root, "rebuilt.bin");
+            var logical = cooked.AsSpan(22 * 2048, 4096).ToArray();
+            File.WriteAllBytes(skeletonPath, skeleton); File.WriteAllBytes(sourcePath, logical);
+            string sha = Sha1(logical); File.WriteAllText(hashPath, $"{sha} GAP_0000022\n");
+            var svc = new SkeletonResurrectionService(); var inspection = await svc.InspectAsync(skeletonPath, hashPath);
+            Assert.Empty(inspection.KnownGapRecoveries);
+            var entry = inspection.Entries.Single(e => e.SpecialKind == SkeletonSpecialKind.Gap);
+            var matches = new Dictionary<string, SkeletonSourceMatch> { [entry.Path] = new(entry, sourcePath, sha, false, SourceLength: logical.Length) };
+            await svc.ResurrectAsync(inspection, matches, outputPath, false);
+            Assert.Equal(expected, File.ReadAllBytes(outputPath)); Assert.Equal(logical, File.ReadAllBytes(sourcePath));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]

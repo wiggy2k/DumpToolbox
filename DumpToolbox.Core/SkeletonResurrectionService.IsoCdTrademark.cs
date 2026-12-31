@@ -142,7 +142,7 @@ public sealed partial class SkeletonResurrectionService
                 return false;
 
             ReadOnlySpan<byte> app = pvd.Slice(883, 512);
-            // ISOCD FS/TM record observed on both CDTV and CD32 masters:
+            // ISOCD FS/TM record format for CDTV and CD32 masters:
             // 00 'F' 'S' 00 00 'T' 'M' 00 14 00 [24-bit BE length] 00 [24-bit BE LBA]
             if (app[0] != 0 || app[1] != (byte)'F' || app[2] != (byte)'S' || app[3] != 0 ||
                 app[4] != 0 || app[5] != (byte)'T' || app[6] != (byte)'M' || app[7] != 0 || app[8] != 0x14)

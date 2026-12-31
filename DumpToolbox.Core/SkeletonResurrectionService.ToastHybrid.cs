@@ -58,6 +58,17 @@ public sealed partial class SkeletonResurrectionService
         int imageBaseLba,
         string expectedSha1)
     {
+        foreach (var candidate in EnumerateToastHybridSystemAreas(assessment, imageBaseLba))
+        {
+            var match = MatchKnownPayload(candidate.Payload, expectedSha1, candidate.Pattern);
+            if (match is not null) return match;
+        }
+        return null;
+    }
+
+    internal static IEnumerable<(string Pattern, byte[] Payload)> EnumerateToastHybridSystemAreas(
+        ToastHybridRecoveryAssessment assessment, int imageBaseLba)
+    {
         long absoluteStart64 = checked(
             assessment.HfsPartitionStartLba * 4 + assessment.HfsPartitionStartByteOffset / 512);
         long relativeStart64 = checked(
@@ -66,7 +77,7 @@ public sealed partial class SkeletonResurrectionService
         if (absoluteStart64 < 4 || absoluteStart64 > uint.MaxValue ||
             relativeStart64 < 4 || relativeStart64 > uint.MaxValue)
         {
-            return null;
+            yield break;
         }
 
         foreach (uint partitionStart in new[] { (uint)absoluteStart64, (uint)relativeStart64 }.Distinct())
@@ -111,17 +122,12 @@ public sealed partial class SkeletonResurrectionService
                     hfsEntry.Slice(84, 4),
                     assessment.HfsPartitionBlockCount);
 
-                KnownSystemAreaRecoveryInfo? match = MatchKnownPayload(
-                    payload,
-                    expectedSha1,
+                yield return (
                     $"Toast hybrid Apple partition map; {partitionName}; HFS blocks " +
-                    $"{partitionStart:N0}-{ddmBlockCount:N0}");
-                if (match is not null)
-                    return match;
+                    $"{partitionStart:N0}-{ddmBlockCount:N0}", payload);
             }
         }
 
-        return null;
     }
 
     private static async Task<IReadOnlyList<KnownGapRecoveryInfo>> AddToastHybridGapRecoveriesAsync(
@@ -140,11 +146,8 @@ public sealed partial class SkeletonResurrectionService
         long partitionEndByte = checked(
             partitionStartByte + (long)assessment.HfsPartitionBlockCount * 512);
 
-        // Across the checked Toast 7/9 builder/optimizer images, the HFS partition
-        // is followed by exactly 152 zero logical sectors. The generic zero-GAP
-        // rule has already proved the bytes through the manifest hash; attach the
-        // mastering-specific explanation when its geometry agrees too. Earlier
-        // Toast versions can receive the label only when both checks also pass.
+        // Label a Toast post-HFS gap only when its geometry matches the 152-sector layout and the manifest
+        // hash verifies the zero bytes.
         if (partitionEndByte % CookedSectorSize == 0)
         {
             long tailStartLba = partitionEndByte / CookedSectorSize;

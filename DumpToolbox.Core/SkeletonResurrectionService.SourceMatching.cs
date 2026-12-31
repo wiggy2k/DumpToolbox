@@ -86,8 +86,7 @@ public sealed partial class SkeletonResurrectionService
                  CanGenerateSystemArea(inspection)))
                 continue;
 
-            if (!string.IsNullOrWhiteSpace(entry.Sha1) && !entry.Sha1.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase))
-                AddExpected(expected, entry.Sha1, entry, false);
+            AddRedumperFileHashes(expected, entry);
             if (!string.IsNullOrWhiteSpace(entry.XaSha1) && !entry.XaSha1.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase))
                 AddExpected(expected, entry.XaSha1, entry, true);
         }
@@ -359,11 +358,12 @@ public sealed partial class SkeletonResurrectionService
         => Task.Run(async () =>
         {
             if (inspection.SourceKind != SkeletonSourceKind.Redumper)
-                throw new InvalidOperationException("Direct ISO/BIN source scanning is currently a Skeletool feature.");
+                throw new InvalidOperationException("Direct source-image scanning is currently a Skeletool feature.");
             if (string.IsNullOrWhiteSpace(sourceImagePath) || !File.Exists(sourceImagePath))
-                throw new FileNotFoundException("Source ISO/BIN image not found.", sourceImagePath);
+                throw new FileNotFoundException("Source disc image not found.", sourceImagePath);
 
-            string imagePath = Path.GetFullPath(sourceImagePath);
+            var preparedSource = await SourceDiscImagePreparation.PrepareAsync(sourceImagePath, cancellationToken).ConfigureAwait(false);
+            string imagePath = preparedSource.Path;
             await using SkeletonImageReader reader = await SkeletonImageReader.OpenAsync(imagePath, cancellationToken).ConfigureAwait(false);
             IsoTree tree;
             try
@@ -415,12 +415,15 @@ public sealed partial class SkeletonResurrectionService
                 // unrelated same-hash file can never satisfy a special entry.
                 if (entry.SpecialKind is SkeletonSpecialKind.SystemArea or SkeletonSpecialKind.Gap)
                     continue;
-                if (IsSha1(entry.Sha1)) AddExpected(expected, entry.Sha1!, entry, false);
+                AddRedumperFileHashes(expected, entry);
                 if (IsSha1(entry.XaSha1)) AddExpected(expected, entry.XaSha1!, entry, true);
             }
 
             var matches = new Dictionary<string, SkeletonSourceMatch>(StringComparer.OrdinalIgnoreCase);
             IReadOnlyList<IsoFileExtent> scanFiles = IncludeVerifiedNeroProjects(tree);
+            var boundaryTargetsByDeclaredLength = inspection.Entries
+                .Where(entry => entry.CanRestore && entry.IsoDeclaredDataLength is not null && IsSha1(entry.Sha1))
+                .ToLookup(entry => entry.IsoDeclaredDataLength!.Value);
             SkeletonContentEntry[] specialEntries = inspection.Entries
                 .Where(entry => entry.CanRestore &&
                                 !entry.IsEmpty &&
@@ -436,11 +439,16 @@ public sealed partial class SkeletonResurrectionService
             foreach (IsoFileExtent file in scanFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                IReadOnlyList<SkeletonSourceImageExtent> sourceExtents = ReadableSourcePrefix(
+                    file.LogicalExtents, reader.BaseLba, reader.SectorCount);
+                long sourceLength = sourceExtents.Sum(extent => extent.Length);
                 string sha1;
                 try
                 {
+                    if (sourceLength == 0 && file.LogicalLength > 0)
+                        throw new EndOfStreamException("File starts outside source image.");
                     sha1 = await reader.CalculateForm1ExtentsSha1Async(
-                        file.LogicalExtents,
+                        sourceExtents.Count == 0 ? file.LogicalExtents : sourceExtents,
                         cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or EndOfStreamException or OverflowException)
@@ -474,14 +482,37 @@ public sealed partial class SkeletonResurrectionService
                         // hashes require a raw 2324-byte Form2 payload and are therefore
                         // not claimed by this generic image-file reader.
                         if (xa) continue;
-                        SkeletonContentEntry matchedEntry = ResolveRedumperEntryGeometryForSourceLength(entry, file.LogicalLength);
-                        if (matchedEntry.DataLength != file.LogicalLength)
+                        if ((entry.IsoFileFlags & 4) != (file.Flags & 4)) continue;
+                        SkeletonContentEntry matchedEntry = ResolveRedumperEntryGeometryForSourceLength(entry, sourceLength);
+                        if (matchedEntry.DataLength != sourceLength)
+                            continue;
+                        // Equal payload hashes do not imply equal file-end slack.
+                        // Retain an exact pathname correspondence when a later
+                        // duplicate contains the same logical bytes elsewhere.
+                        if (matches.TryGetValue(entry.Path, out var previous) &&
+                            string.Equals(previous.SourceRelativePath, entry.IsoOriginalPath ?? entry.Path, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(file.Path, entry.IsoOriginalPath ?? entry.Path, StringComparison.OrdinalIgnoreCase))
                             continue;
                         matches[entry.Path] = new SkeletonSourceMatch(matchedEntry, imagePath, sha1, false,
-                            "ISO/BIN image logical file SHA1", file.Path, file.Lba, file.LogicalLength, SourceImageExtents: file.LogicalExtents);
+                            sourceLength < file.LogicalLength ? "ISO/BIN image stored file-prefix SHA1" : "ISO/BIN image logical file SHA1",
+                            file.Path, file.Lba, sourceLength, SourceImageExtents: sourceExtents);
                         progress?.Report(new SkeletonSourceScanProgress(processed, totalItems, processedBytes, totalBytes,
                             file.Path, entry.Path, $"{imagePath}::{file.Path}", false));
                     }
+                }
+
+                // A complete donor can also supply a boundary-limited target's
+                // prefix, but the prefix itself must match the native hash.
+                foreach (SkeletonContentEntry entry in boundaryTargetsByDeclaredLength[file.LogicalLength]
+                             .Where(entry => entry.DataLength < sourceLength && !matches.ContainsKey(entry.Path)))
+                {
+                    var prefix = ReadableSourcePrefix(file.LogicalExtents, reader.BaseLba, reader.SectorCount, entry.DataLength);
+                    string prefixSha1 = await reader.CalculateForm1ExtentsSha1Async(prefix, cancellationToken).ConfigureAwait(false);
+                    if (!prefixSha1.Equals(entry.Sha1, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    matches[entry.Path] = new SkeletonSourceMatch(entry, imagePath, prefixSha1, false,
+                        "ISO/BIN image target-bounded file-prefix SHA1", file.Path, file.Lba, entry.DataLength,
+                        SourceImageExtents: prefix);
                 }
 
                 processedBytes += file.LogicalLength; processed++;
@@ -598,6 +629,8 @@ public sealed partial class SkeletonResurrectionService
                     FilesSkipped: sha1 is null ? 1 : 0));
             }
 
+            await RecoverCabinetImageSourcesAsync(inspection, imagePath, scanFiles, matches, progress,
+                cancellationToken).ConfigureAwait(false);
             return (IReadOnlyDictionary<string, SkeletonSourceMatch>)matches;
         }, cancellationToken);
 
@@ -771,7 +804,12 @@ public sealed partial class SkeletonResurrectionService
     {
         _ = recursive; // DIC mode always scans all descendants; retained for API compatibility.
 
-        JolietNamingProfile? masteringNamingProfile = JolietNamingRuleService.ResolveForInspection(inspection, out _, out _);
+        JolietNamingProfile? masteringNamingProfile = JolietNamingRuleService.ResolveForInspection(inspection, out var masteringIdentity, out _);
+        bool primaryOnlyNamespace = HasCompletePrimaryOnlyNamespace(inspection);
+        var ordinalPolicy = HexOrdinalWriterPolicy(masteringIdentity);
+        string ordinalMatchMethod = ordinalPolicy.AllowShortPrefix
+            ? "DICSimulator NATIVE_WIDTH_HEX_ORDINAL_PATH_CHAIN"
+            : "DICSimulator PREFIX3_HEX_ORDINAL_PATH_CHAIN";
 
         // DIC source matching is intentionally strict.  Only the primary ISO9660
         // relative path/filename and exact byte length are used.  Matching is
@@ -800,12 +838,22 @@ public sealed partial class SkeletonResurrectionService
             !extractorManifestMatches &&
             IsoExtractionManifestService.IsPayloadOnlyCompatible(extractorManifest, inspection, out _);
 
+        var requiredForkSizes = inspection.Entries.Where(entry => entry.RequiresSource && (entry.IsoFileFlags & 4) != 0)
+            .Select(entry => entry.DataLength).ToHashSet();
         FileInfo[] files = Directory.EnumerateFiles(directory, "*", option)
             .Select(path => new FileInfo(path))
             .Where(info => !excluded.Contains(Path.GetFullPath(info.FullName)))
-            .Where(info => !Path.GetRelativePath(directory, info.FullName)
-                .Replace('\\', '/')
-                .StartsWith(IsoExtractionManifestService.PrivateDirectoryName + "/", StringComparison.OrdinalIgnoreCase))
+            .Where(info =>
+            {
+                string relative = Path.GetRelativePath(directory, info.FullName).Replace('\\', '/');
+                // The NRI payload signature and exact size are validated below;
+                // its private extraction filename supplies no disc geometry.
+                return !relative.StartsWith(IsoExtractionManifestService.PrivateDirectoryName + "/", StringComparison.OrdinalIgnoreCase) ||
+                    relative.StartsWith(IsoExtractionManifestService.PrivateDirectoryName + "/nero/", StringComparison.OrdinalIgnoreCase) &&
+                    info.Extension.Equals(".nri", StringComparison.OrdinalIgnoreCase) ||
+                    relative.StartsWith(IsoExtractionManifestService.PrivateDirectoryName + "/files/", StringComparison.OrdinalIgnoreCase) &&
+                    requiredForkSizes.Contains(info.Length) && IsClassicResourceFork(info.FullName);
+            })
             .ToArray();
 
         var bySizeAndPath = new Dictionary<string, List<FileInfo>>(StringComparer.OrdinalIgnoreCase);
@@ -828,10 +876,7 @@ public sealed partial class SkeletonResurrectionService
             .ToArray();
         var matches = new Dictionary<string, SkeletonSourceMatch>(StringComparer.OrdinalIgnoreCase);
 
-        // v0.3.2: one retained source payload may satisfy only one distinct primary
-        // physical extent. Reuse is permitted only for explicit shared-extent aliases.
-        // This mirrors the DICSimulator v0.0.12 safety rule and prevents a strong early
-        // match from being silently reused by a later fuzzy/ordinal fallback.
+        // Reuse a matched source payload only for aliases that explicitly share the same physical extent.
         var sourceClaims = new Dictionary<string, HashSet<uint>>(GetPathComparer());
         var identicalPayloadComparisons = new Dictionary<string, bool>(StringComparer.Ordinal);
 
@@ -881,6 +926,23 @@ public sealed partial class SkeletonResurrectionService
             return GetDicParentPath(NormalizeDicRelativePath(primaryPath)).ToUpperInvariant();
         }
 
+        bool HasUniqueLiteralLevel1Identity(FileInfo source)
+        {
+            string relative = relativePaths[source.FullName];
+            string[] components = relative.Split('/');
+            if (!primaryOnlyNamespace && components.Where((component, index) => !JolietNameProjection.ToIsoLevel1(
+                    component, index == components.Length - 1).Equals(component, StringComparison.OrdinalIgnoreCase)).Any())
+                return false;
+
+            // A literal 8.3 sibling with its own unique exact record is not evidence
+            // of a collision merely because its name also resembles an _N alias.
+            // Check the complete sets, before source claims can shrink either side.
+            return bySizeAndPath[DicPathSizeKey(relative, source.Length)].Count == 1 &&
+                requiredEntries.Count(other => (other.IsoFileFlags & 0x04) == 0 &&
+                    other.DataLength == source.Length && GetDicEntryAliases(other)
+                        .Any(alias => NormalizeDicRelativePath(alias).Equals(relative, StringComparison.OrdinalIgnoreCase))) == 1;
+        }
+
         bool TryResolveLevel1CollisionFamilyByRank(SkeletonContentEntry target, out FileInfo? selected)
         {
             selected = null;
@@ -920,7 +982,7 @@ public sealed partial class SkeletonResurrectionService
                     continue;
 
                 string[] projectedLeaves = sourceFamily
-                    .Select(file => ProjectJolietComponentToIsoLevel1(GetDicFilename(relativePaths[file.FullName]), true))
+                    .Select(file => JolietNameProjection.ToIsoLevel1(GetDicFilename(relativePaths[file.FullName]), true))
                     .ToArray();
                 bool hasLevel1Collision = projectedLeaves
                     .GroupBy(leaf => leaf, StringComparer.OrdinalIgnoreCase)
@@ -979,60 +1041,7 @@ public sealed partial class SkeletonResurrectionService
         }
 
         Dictionary<string, string> BuildProvenParentMap()
-        {
-            // A successfully matched child proves that its source parent directory and
-            // primary ISO9660 parent directory correspond.  Only retain mutual-unique
-            // parent pairs so one source directory can never become an accidental anchor
-            // for two different primary directories (or vice versa).
-            var observations = matches.Values
-                .Where(match => match.Entry.SpecialKind == SkeletonSpecialKind.None)
-                .Where(match => (match.Entry.IsoFileFlags & 0x04) == 0)
-                .Select(match =>
-                {
-                    string? relative = !string.IsNullOrWhiteSpace(match.SourceRelativePath)
-                        ? NormalizeDicRelativePath(match.SourceRelativePath!)
-                        : relativePaths.TryGetValue(match.SourcePath, out string? discovered)
-                            ? NormalizeDicRelativePath(discovered)
-                            : null;
-                    return relative is null
-                        ? null
-                        : new
-                        {
-                            TargetParent = GetPrimaryIsoParent(match.Entry),
-                            SourceParent = GetDicParentPath(relative).ToUpperInvariant()
-                        };
-                })
-                .Where(item => item is not null)
-                .Select(item => item!)
-                .ToArray();
-
-            var targetToSources = observations
-                .GroupBy(item => item.TargetParent, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(
-                    group => group.Key,
-                    group => group.Select(item => item.SourceParent).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
-            var sourceToTargets = observations
-                .GroupBy(item => item.SourceParent, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(
-                    group => group.Key,
-                    group => group.Select(item => item.TargetParent).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
-
-            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach ((string targetParent, string[] sourceParents) in targetToSources)
-            {
-                if (sourceParents.Length != 1)
-                    continue;
-                string sourceParent = sourceParents[0];
-                if (!sourceToTargets.TryGetValue(sourceParent, out string[]? targetParents) ||
-                    targetParents.Length != 1 ||
-                    !targetParents[0].Equals(targetParent, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                result[targetParent] = sourceParent;
-            }
-            return result;
-        }
+            => BuildDicProvenParentMap(matches.Values, relativePaths);
 
         int processedEntries = 0;
         long lastProgressTick = 0;
@@ -1060,6 +1069,22 @@ public sealed partial class SkeletonResurrectionService
             cancellationToken.ThrowIfCancellationRequested();
             FileInfo? selected = null;
             string matchMethod = "ISO9660 exact relative path+filename+size";
+
+            if (entry.SpecialKind == SkeletonSpecialKind.NeroProject && bySize.TryGetValue(entry.DataLength, out var nriFiles))
+            {
+                var candidates = nriFiles.Where(file =>
+                {
+                    using var stream = File.OpenRead(file.FullName);
+                    var header = new byte[Math.Min(256, checked((int)Math.Min(file.Length, 256)))];
+                    stream.ReadExactly(header);
+                    return NeroNriDetector.TryReadPayloadSignature(header, out _);
+                }).ToArray();
+                if (candidates.Length == 1)
+                {
+                    selected = candidates[0];
+                    matchMethod = "Nero NRI signature + unique exact payload length";
+                }
+            }
 
             if (narrowJolietWarningSignature &&
                 ReferenceEquals(entry, ordinaryPositiveEntries[0]) &&
@@ -1146,6 +1171,59 @@ public sealed partial class SkeletonResurrectionService
                 }
             }
 
+            if (selected is null && entry.SpecialKind == SkeletonSpecialKind.None &&
+                entry.IsoOriginalPath?.Replace('\\', '/').EndsWith('/') == true)
+            {
+                // Match the extractor's host-safe empty-name placeholder by the
+                // logged parent path and exact size; no source extent is consulted.
+                var candidates = GetDicEntryAliases(entry)
+                    .Where(alias => alias.Replace('\\', '/').EndsWith('/'))
+                    .SelectMany(alias => new[] { alias + "_", alias + ".", alias + ".." })
+                    .SelectMany(path => bySizeAndPath.TryGetValue(DicPathSizeKey(path, entry.DataLength), out var found) ? found : [])
+                    .Where(file => SourceAvailableForEntry(file, entry))
+                    .DistinctBy(file => file.FullName, GetPathComparer()).ToArray();
+                if (candidates.Length == 1 || candidates.Length > 1 && candidates.Skip(1).All(file => SourcePayloadsAreIdentical(candidates[0], file)))
+                {
+                    selected = candidates[0];
+                    matchMethod = "ISO empty filename host placeholder + exact parent path and size";
+                }
+            }
+
+            if (selected is null && (entry.IsoFileFlags & 0x04) != 0 &&
+                bySize.TryGetValue(entry.DataLength, out var resourceSizeCandidates))
+            {
+                var allForks = resourceSizeCandidates.Where(file => IsClassicResourceFork(file.FullName)).ToArray();
+                var forks = allForks.Where(file => SourceAvailableForEntry(file, entry)).ToArray();
+                var ownerNames = GetDicEntryAliases(entry).Select(GetDicFilename).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var namedForks = forks.Where(file =>
+                {
+                    if (!Path.GetRelativePath(directory, file.FullName).Replace('\\', '/').StartsWith(
+                        IsoExtractionManifestService.PrivateDirectoryName + "/files/", StringComparison.OrdinalIgnoreCase)) return false;
+                    // Only the retained leaf name is used. Directory offsets and LBA
+                    // values in the extraction envelope are deliberately ignored.
+                    var leaf = Regex.Match(file.Name, @"^(?:DIR_\d+_OFF_\d+_)?LBA_\d+_FLAGS_04_(.+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                    return leaf.Success && ownerNames.Contains(DiscExtractionHostNames.Decode(leaf.Groups[1].Value)) &&
+                        (entry.RecordingTime is not DateTimeOffset timestamp || SourceTimestampMatchesDicRecordingTime(file, timestamp));
+                }).ToArray();
+                if (namedForks.Length == 1)
+                { selected = namedForks[0]; matchMethod = "ISO Associated retained filename + exact size and timestamp + validated resource fork (no source geometry)"; }
+                else if (forks.Length == 1 && requiredEntries.Count(e => (e.IsoFileFlags & 0x04) != 0 && e.DataLength == entry.DataLength) == 1)
+                { selected = forks[0]; matchMethod = "ISO Associated record + exact unique size + validated classic resource fork"; }
+                else if (entry.RecordingTime is DateTimeOffset forkTime)
+                {
+                    var timed = forks.Where(file => SourceTimestampMatchesDicRecordingTime(file, forkTime)).ToArray();
+                    if (timed.Length == 1 && requiredEntries.Count(other => (other.IsoFileFlags & 0x04) != 0 &&
+                        other.DataLength == entry.DataLength && other.RecordingTime is DateTimeOffset otherTime &&
+                        SourceTimestampMatchesDicRecordingTime(timed[0], otherTime)) == 1)
+                    { selected = timed[0]; matchMethod = "ISO Associated record + exact size + mutually unique recording timestamp + validated classic resource fork"; }
+                }
+                if (selected is null && forks.Length > 0 && allForks.Length > 1 &&
+                    allForks.Skip(1).All(file => SourcePayloadsAreIdentical(allForks[0], file)))
+                {
+                    selected = forks[0];
+                    matchMethod = "ISO Associated record + exact size + validated byte-equivalent resource forks";
+                }
+            }
             if (selected is null && (entry.IsoFileFlags & 0x04) == 0)
             foreach (string alias in GetDicEntryAliases(entry))
             {
@@ -1158,7 +1236,7 @@ public sealed partial class SkeletonResurrectionService
 
                 FileInfo[] exact = candidates
                     .Where(candidate => SourceAvailableForEntry(candidate, entry))
-                    .Where(candidate => candidate.Name.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
+                    .Where(candidate => DiscExtractionHostNames.Decode(candidate.Name).Equals(expectedName, StringComparison.OrdinalIgnoreCase))
                     .GroupBy(candidate => candidate.FullName, GetPathComparer())
                     .Select(group => group.First())
                     .ToArray();
@@ -1173,7 +1251,6 @@ public sealed partial class SkeletonResurrectionService
                     FileInfo[] competingProjections = bySize.TryGetValue(entry.DataLength, out List<FileInfo>? sameSizeForExactGuard)
                         ? sameSizeForExactGuard.Where(candidate =>
                             !GetPathComparer().Equals(Path.GetFullPath(candidate.FullName), Path.GetFullPath(exactCandidate.FullName)) &&
-                            SourceAvailableForEntry(candidate, entry) &&
                             relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
                             JolietPathProjectsToIsoPath(
                                 relative,
@@ -1193,19 +1270,19 @@ public sealed partial class SkeletonResurrectionService
                     // that payload-neutral case the literal complete path is the strongest
                     // available pathname evidence, and retaining it prevents the weaker
                     // collision resolver from swapping Joliet names between extents.
-                    // Keep the existing conservative deferral whenever even one competing
-                    // payload differs or the mastering profile is not CeQuadrat/WinOnCD.
+                    // This payload-equivalence exception requires CeQuadrat/WinOnCD.
                     bool identicalCeQuadratAliasTie = competingProjection &&
                         IsCeQuadratOrWinOnCdNamingProfile(masteringNamingProfile) &&
                         competingProjections.All(candidate => SourcePayloadsAreIdentical(exactCandidate, candidate));
 
-                    // DICSimulator v0.0.12 exposed a dangerous case where a literal Joliet
-                    // sibling and another same-size long name can both collapse onto the
-                    // same primary ISO identifier. Defer rather than letting the literal
-                    // spelling win merely because it happens to exist on disk. The narrow
-                    // CeQuadrat exception above is safe for payload placement because every
-                    // otherwise-plausible source was compared byte-for-byte first.
-                    if (!competingProjection || identicalCeQuadratAliasTie)
+                    bool reciprocalLiteralIdentities = competingProjection &&
+                        HasUniqueLiteralLevel1Identity(exactCandidate) &&
+                        competingProjections.All(HasUniqueLiteralLevel1Identity);
+
+                    // Defer a literal Joliet match if a same-size long name projects to the same primary identifier.
+                    // Reciprocal exact Level-1 identities are distinct. The CeQuadrat exception requires equivalent
+                    // payload placement.
+                    if (!competingProjection || identicalCeQuadratAliasTie || reciprocalLiteralIdentities)
                     {
                         selected = exactCandidate;
                         break;
@@ -1213,27 +1290,16 @@ public sealed partial class SkeletonResurrectionService
                 }
             }
 
-            // Some ISO9660 Level-1 collision allocators renumber an entire sibling run
-            // after one long Joliet name collides with an earlier 8.3 projection. Ultimate
-            // Solitaire 1000 demonstrates a same-size run; Vojna s terrorom demonstrates
-            // that the allocator sequence can span mixed file sizes. A literal projection+size
-            // match is therefore actively misleading for shifted members. Before using that
-            // rule, recognise a complete same-parent sibling sequence whose source lexical
-            // order is independently anchored to target physical extent order in multiple
-            // places, with exact size agreement required for every rank-paired member.
+            // A collision can renumber an entire sibling sequence across file sizes. Require multiple independent
+            // anchors between lexical source order and physical extent order, with exact sizes at every rank.
             if (selected is null && TryResolveLevel1CollisionFamilyByRank(entry, out FileInfo? rankedCollisionSource))
             {
                 selected = rankedCollisionSource;
                 matchMethod = "Joliet Level-1 collision directory: source lexical rank -> DIC extent rank + exact per-pair size";
             }
 
-            // Normal folder copies of Joliet discs expose the supplementary/user-visible
-            // names, not necessarily the primary ISO9660 8.3 identifiers recorded by DIC.
-            // If the exact primary path was not present, project each same-sized source
-            // path to conservative ISO9660 Level-1 components and accept it only when the
-            // resulting path identifies this one DIC record unambiguously.  This allows
-            // examples such as BlackMirror.ico -> BLACKMIR.ICO and Setup-1.bin ->
-            // SETUP_1.BIN without weakening the exact-size requirement.
+            // If the primary path is absent, project same-size Joliet paths to ISO9660 Level 1 and require a
+            // unique match.
             if (selected is null && (entry.IsoFileFlags & 0x04) == 0 &&
                 bySize.TryGetValue(entry.DataLength, out List<FileInfo>? sizeCandidates))
             {
@@ -1349,14 +1415,13 @@ public sealed partial class SkeletonResurrectionService
             }
         }
 
-        // Some mastering tools resolve ISO9660 Level-1 filename collisions by replacing
-        // the trailing underscore of the projected 8-character stem with a numeric
-        // discriminator.  Street Fighter IV, for example, maps the Joliet names
-        // Mar2009_d3dx10_41_x64.cab / ...x86.cab to MAR2009_.CAB / MAR20092.CAB.
-        // The discriminator is collision-order dependent, so never predict its number.
-        // Reconcile only the still-unmatched DIC records against source files not already
-        // consumed by a stronger match, requiring complete parent-path compatibility,
-        // collision-family compatibility, exact size, and bidirectional uniqueness.
+        // Some mastering tools resolve ISO9660 Level-1 filename collisions by replacing the trailing
+        // underscore of the projected 8-character stem with a numeric discriminator. The discriminator is
+        // collision-order dependent, so never predict its number. Reconcile only the still-unmatched DIC
+        // records against source files not already consumed by a stronger match, requiring complete
+        // parent-path compatibility, collision-family compatibility, exact size, and bidirectional
+        // uniqueness. Ordinary projections must remain in these candidate sets: excluding a source's own
+        // literal identity can turn an ambiguous numeric family into a false swap.
         var usedSourcePaths = new HashSet<string>(
             matches.Values.Select(match => Path.GetFullPath(match.SourcePath)),
             GetPathComparer());
@@ -1376,7 +1441,9 @@ public sealed partial class SkeletonResurrectionService
                 .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
                                     GetDicEntryAliases(entry)
                                         .Select(NormalizeDicRelativePath)
-                                        .Any(expected => JolietPathMatchesIsoCollisionAlias(relative, expected)))
+                                        .Any(expected => JolietPathMatchesIsoCollisionAlias(relative, expected) ||
+                                            JolietPathProjectsToIsoPath(relative, expected, masteringNamingProfile,
+                                                terminalIsFile: true, allowOpaqueTildeAlias: false)))
                 .GroupBy(candidate => candidate.FullName, GetPathComparer())
                 .Select(group => group.First())
                 .ToArray();
@@ -1386,13 +1453,14 @@ public sealed partial class SkeletonResurrectionService
 
             FileInfo selected = candidates[0];
             string selectedRelative = relativePaths[selected.FullName];
-            int reverseCompatibleEntries = collisionUnmatched.Count(other =>
-                !matches.ContainsKey(other.Path) &&
+            int reverseCompatibleEntries = requiredEntries.Count(other =>
                 (other.IsoFileFlags & 0x04) == 0 &&
                 other.DataLength == selected.Length &&
                 GetDicEntryAliases(other)
                     .Select(NormalizeDicRelativePath)
-                    .Any(expected => JolietPathMatchesIsoCollisionAlias(selectedRelative, expected)));
+                    .Any(expected => JolietPathMatchesIsoCollisionAlias(selectedRelative, expected) ||
+                        JolietPathProjectsToIsoPath(selectedRelative, expected, masteringNamingProfile,
+                            terminalIsFile: true, allowOpaqueTildeAlias: false)));
 
             if (reverseCompatibleEntries != 1)
                 continue;
@@ -1453,21 +1521,17 @@ public sealed partial class SkeletonResurrectionService
             if (candidates.Length != 1)
                 continue;
 
-            // v0.7.92: do not let prior source consumption turn an intrinsically ambiguous
-            // ~N collision family into a false timestamp singleton. Wall Street Tycoon
-            // demonstrated that one premature choice can cascade into several apparently
-            // well-supported but wrong lexical-family choices. Keep such families unresolved
-            // for the family-specific resolvers below unless timestamp+parent was unique before
-            // any sibling was consumed.
-            if (GetTildeAliasIndex(entry) is not null && timestampFamilyCandidates.Length > 1)
+            // Count the complete family before source consumption, including aliases
+            // whose suffix is not decimal. A prior choice cannot prove a timestamp
+            // singleton or start a cascade of mutually dependent identities.
+            if (timestampFamilyCandidates.Length != 1)
                 continue;
 
             FileInfo selected = candidates[0];
             string selectedRelative = relativePaths[selected.FullName];
             string selectedParent = GetDicParentPath(selectedRelative);
 
-            int reverseCompatibleEntries = timestampUnmatched.Count(other =>
-                !matches.ContainsKey(other.Path) &&
+            int reverseCompatibleEntries = requiredEntries.Count(other =>
                 (other.IsoFileFlags & 0x04) == 0 &&
                 other.DataLength == selected.Length &&
                 other.RecordingTime is DateTimeOffset otherRecordingTime &&
@@ -1534,21 +1598,9 @@ public sealed partial class SkeletonResurrectionService
                 .Select(GetDicParentPath)
                 .FirstOrDefault() ?? string.Empty;
 
-            // Restrict the ordinal proof to a formatter-generated numeric alias family
-            // only when the *entire unresolved ambiguity set* belongs to that same
-            // family.  A same-size set can legitimately contain unrelated short-name
-            // families (Dead Man's Hand Disc 2 has DMCB77~1.PDF and DMH_MA~4.PDF).
-            // Treating the first entry's family as authoritative for that mixed set
-            // suppresses the older, independently proven parent-level ordinal fallback.
-            // Unreal Gold's EXTREM~4/~6 groups, by contrast, all share one family and
-            // continue to use the tighter family-local proof.
-            // DOS 8.3 collision aliases shorten their textual prefix as the decimal
-            // suffix grows: ANCHOR~9 becomes ANCHO~10, CURSOR~9 becomes CURSO~10,
-            // etc.  Therefore the literal prefix is not itself a stable family key.
-            // Seed the family from any numeric alias in the unresolved ambiguity set,
-            // then require every member to be prefix-compatible with that family.  An
-            // unsuffixed 8-character first member (for example Z5BUBBLE followed by
-            // Z5BUB~1..~15) is also allowed when it shares the proven family prefix.
+            // Apply family ordering only when all unresolved aliases share a compatible prefix. Mixed families
+            // still need parent-level ordering. Allow an unsuffixed first member and account for the shorter
+            // prefix as ~9 becomes ~10.
             bool hasNumericAliasFamily = false;
             string numericFamilyParent = string.Empty;
             string numericFamilyPrefix = string.Empty;
@@ -1595,10 +1647,7 @@ public sealed partial class SkeletonResurrectionService
                 .Where(match => (match.Entry.IsoFileFlags & 0x04) == 0)
                 .Where(match => relativePaths.TryGetValue(match.SourcePath, out string? relative) &&
                                 JolietParentProjectsToIsoParent(GetDicParentPath(relative), expectedParent))
-                // Prove ordering from siblings in the same formatter-generated numeric alias
-                // family, not from every file in a large directory.  Unreal Gold, for example,
-                // has EXTREM~1..~7 language files amongst hundreds of SYSTEM siblings; the five
-                // already-unambiguous aliases prove the order of the remaining ~4/~6 pair.
+                // Use only siblings from the same numeric alias family to infer ordering.
                 .Where(match => !hasNumericAliasFamily ||
                                 EntryBelongsToNumericShortAliasFamily(
                                     match.Entry,
@@ -1650,16 +1699,16 @@ public sealed partial class SkeletonResurrectionService
             }
         }
 
-        // Final conservative resolver for duplicate-size holes inside an otherwise
-        // independently proven local extent/name sequence.  Some ISO9660 generators use
+        // A local extent/name interval can corroborate an intrinsic, reciprocal
+        // parent/size singleton; it cannot disambiguate duplicate-size siblings.
+        // Some ISO9660 generators use
         // one collision-number namespace across several long-name stems.  A record can
-        // therefore jump from e.g. Z3LUR5~9 to Z3LU~105 even though the Joliet/source
+        // therefore jump from e.g. PREFIX~9 to PREF~105 even though the Joliet/source
         // names themselves remain locally ordered.  Do not try to infer that numbering
         // scheme.  Instead, when an unresolved entry is bracketed in physical extent
         // order by two already-proven source names in the same directory, accept a
-        // same-size unused source only if exactly one candidate sorts strictly between
-        // those two names.  Re-run until no more holes can be filled, because resolving
-        // one duplicate-size hole can make another candidate unique/bracketed.
+        // a same-size source only if it is unique before any sources are consumed
+        // and sorts strictly between independently identified neighbors.
         bool bracketProgress;
         do
         {
@@ -1685,7 +1734,6 @@ public sealed partial class SkeletonResurrectionService
 
                 FileInfo[] candidates = bySize.TryGetValue(entry.DataLength, out List<FileInfo>? sameSize)
                     ? sameSize
-                        .Where(candidate => SourceAvailableForEntry(candidate, entry))
                         .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
                                             JolietParentProjectsToIsoParent(GetDicParentPath(relative), entryParent))
                         .GroupBy(candidate => candidate.FullName, GetPathComparer())
@@ -1693,10 +1741,17 @@ public sealed partial class SkeletonResurrectionService
                         .ToArray()
                     : Array.Empty<FileInfo>();
 
-                if (candidates.Length < 1)
+                if (candidates.Length != 1 || !SourceAvailableForEntry(candidates[0], entry))
                     continue;
 
+                if (requiredEntries.Where(other => (other.IsoFileFlags & 4) == 0 &&
+                        other.DataLength == entry.DataLength && GetDicEntryAliases(other)
+                            .Select(NormalizeDicRelativePath).Select(GetDicParentPath)
+                            .Any(parent => JolietParentProjectsToIsoParent(GetDicParentPath(relativePaths[candidates[0].FullName]), parent)))
+                    .Select(other => other.ExtentLba).Distinct().Count() != 1) continue;
+
                 var localAnchors = matches.Values
+                    .Where(IsIndependentDicBracketAnchor)
                     .Where(match => (match.Entry.IsoFileFlags & 0x04) == 0)
                     .Where(match => relativePaths.TryGetValue(match.SourcePath, out string? relative) &&
                                     JolietParentProjectsToIsoParent(GetDicParentPath(relative), entryParent))
@@ -1734,6 +1789,14 @@ public sealed partial class SkeletonResurrectionService
                 if (bracketed.Length != 1)
                     continue;
 
+                // An unused literal spelling competes with an extent/name guess.
+                // Keep both unresolved for whole-image verification rather than
+                // allowing a speculative neighbor interval to claim that payload.
+                if (candidates.Any(candidate => GetDicEntryAliases(entry).Any(alias =>
+                    GetDicFilename(NormalizeDicRelativePath(alias)).Equals(candidate.Name, StringComparison.OrdinalIgnoreCase)) &&
+                    !candidate.FullName.Equals(bracketed[0].FullName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
                 FileInfo selected = bracketed[0];
                 string selectedRelative = relativePaths[selected.FullName];
                 matches[entry.Path] = new SkeletonSourceMatch(
@@ -1749,14 +1812,9 @@ public sealed partial class SkeletonResurrectionService
         }
         while (bracketProgress);
 
-        // Once two or more extensions have independently proved a DOS-style numeric
-        // alias identity (for example EXTREM~4.DET/EST -> ExtremeDGen.det/est), carry
-        // that proven ~N -> long-stem identity across sibling extensions.  This avoids
-        // forcing same-sized tiny files such as .FRT/.ITT to rediscover an identity
-        // that the formatter family has already established.  The propagation remains
-        // conservative: same parent, same short prefix and numeric suffix, at least two
-        // independently matched extension anchors agreeing on one long stem, exact size,
-        // matching extension, and a unique unused source candidate are all required.
+        // Propagate a short-name mapping across extensions only when two independent extensions agree on the
+        // same long stem. Require the same parent, prefix and numeric suffix, exact size, matching extension
+        // and one unused source.
         static bool TryGetNumericAliasIdentity(SkeletonContentEntry entry, out string parent, out string prefix, out int number, out string extension)
         {
             foreach (string alias in GetDicEntryAliases(entry))
@@ -1864,88 +1922,11 @@ public sealed partial class SkeletonResurrectionService
             ClaimSource(selected, entry);
         }
 
-        // v0.7.92: strict zero-based terminal ordinal families. Some mastering runs use
-        // DOS collision aliases ~1, ~2, ... for long names whose own visible terminal number
-        // is 0, 1, ... (for example HIGHLI~1.BMP -> highlight0.bmp and HIGHLI~2.BMP ->
-        // highlight1.bmp). This is accepted only as a CLOSED local family: at least two
-        // unresolved aliases in one parent/family/extension, consecutive alias indices starting
-        // at 1, exactly the same number of unused family-compatible source files, and consecutive
-        // source terminal numbers starting at 0. Exact size and recording timestamp must also
-        // agree for every pair. This avoids treating a lone foo~1 -> foo0 resemblance as proof.
-        var zeroBasedGroups = requiredEntries
-            .Where(entry => !matches.ContainsKey(entry.Path))
-            .Where(entry => (entry.IsoFileFlags & 0x04) == 0)
-            .Select(entry => TryGetTildeAliasInfo(entry, out string parent, out string family, out int index, out string extension)
-                ? new { Entry = entry, Parent = parent, Family = family, Index = index, Extension = extension }
-                : null)
-            .Where(item => item is not null)
-            .Select(item => item!)
-            .GroupBy(item => item.Parent + "|" + item.Family + "|" + item.Extension, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        // Ordinal source order remains a candidate until complete image hashes verify.
+        // DicClosedOrdinalFamilyRecoveryService tests complete reciprocal families.
 
-        foreach (var familyGroup in zeroBasedGroups)
-        {
-            var targets = familyGroup.OrderBy(item => item.Index).ToArray();
-            if (targets.Length < 2)
-                continue;
-            if (!targets.Select((item, position) => item.Index == position + 1).All(value => value))
-                continue;
-
-            string targetParent = targets[0].Parent;
-            string familyKey = targets[0].Family;
-            string targetExtension = targets[0].Extension;
-            var familySources = files
-                .Where(candidate => !sourceClaims.ContainsKey(Path.GetFullPath(candidate.FullName)))
-                .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                    JolietParentProjectsToIsoParent(GetDicParentPath(relative), targetParent) &&
-                                    SourceMatchesAliasFamily(GetDicFilename(relative), familyKey, targetExtension) &&
-                                    TryGetTerminalNumber(GetDicFilename(relative), out _))
-                .GroupBy(candidate => candidate.FullName, GetPathComparer())
-                .Select(group => group.First())
-                .Select(candidate => new
-                {
-                    File = candidate,
-                    Number = TryGetTerminalNumber(GetDicFilename(relativePaths[candidate.FullName]), out int number) ? number : -1
-                })
-                .OrderBy(item => item.Number)
-                .ToArray();
-
-            if (familySources.Length != targets.Length ||
-                !familySources.Select((item, position) => item.Number == position).All(value => value))
-                continue;
-
-            bool allPairsCompatible = true;
-            for (int i = 0; i < targets.Length; i++)
-            {
-                SkeletonContentEntry target = targets[i].Entry;
-                FileInfo source = familySources[i].File;
-                if (source.Length != target.DataLength ||
-                    (target.RecordingTime is DateTimeOffset timestamp && !SourceTimestampMatchesDicRecordingTime(source, timestamp)) ||
-                    !SourceAvailableForEntry(source, target))
-                {
-                    allPairsCompatible = false;
-                    break;
-                }
-            }
-            if (!allPairsCompatible)
-                continue;
-
-            for (int i = 0; i < targets.Length; i++)
-            {
-                SkeletonContentEntry target = targets[i].Entry;
-                FileInfo source = familySources[i].File;
-                matches[target.Path] = new SkeletonSourceMatch(target, source.FullName, string.Empty, false,
-                    "DICSimulator ZERO_BASED_TERMINAL_ORDINAL_FAMILY", relativePaths[source.FullName]);
-                ClaimSource(source, target);
-            }
-        }
-
-        // v0.3.5: port the DICSimulator rules that remained clean across the A/A2/A3/A4
-        // holdout corpus. These are deliberately local, evidence-learned rules. They do not
-        // assume a global ~N ordering and they never use target/oracle payload hashes.
-        //
-        // Run them to a fixpoint because a newly proved family member can become the second
-        // anchor required to prove another member of the same local collision family.
+        // Repeat family matching until no assignments change. A new match may provide the second anchor for
+        // another sibling.
         bool simulatorRuleProgress;
         do
         {
@@ -1998,12 +1979,11 @@ public sealed partial class SkeletonResurrectionService
                 simulatorRuleProgress = true;
             }
 
-            // v0.7.98: deterministic Windows hashed-8.3 path-chain resolver.  The existing
-            // WINDOWS_NT_HASHED_83_EXACT rule requires a previously-proven parent map; that is too
-            // restrictive when parent directories themselves were generated with Windows checksum
-            // aliases.  Here every path component is compared deterministically: an ordinary
-            // ISO9660 projection or the exact RtlGenerate8dot3Name checksum-form alias may satisfy
-            // the corresponding target component.  Exact size/time and one unused source remain
+            // Deterministic Windows hashed-8.3 path-chain resolver. The existing WINDOWS_NT_HASHED_83_EXACT rule
+            // requires a previously-proven parent map; that is too restrictive when parent directories themselves
+            // were generated with Windows checksum aliases. Here every path component is compared
+            // deterministically: an ordinary ISO9660 projection or the exact RtlGenerate8dot3Name checksum-form
+            // alias may satisfy the corresponding target component. Exact size/time and one unused source remain
             // mandatory, so this does not turn into a fuzzy path guess.
             foreach (SkeletonContentEntry entry in requiredEntries
                          .Where(entry => !matches.ContainsKey(entry.Path))
@@ -2038,13 +2018,8 @@ public sealed partial class SkeletonResurrectionService
                 simulatorRuleProgress = true;
             }
 
-            // v0.7.98: Acclaim/Xbox-style PREFIX3_HEX_ORDINAL path-chain resolver.  The formatter
-            // derives PREFIX_XXXX from the first three folded characters and the one-based ordinal
-            // among *all* siblings in the source directory.  Permit this deterministic transform at
-            // any path level (directory and leaf) while also allowing components which stayed as an
-            // ordinary ISO projection.  This handles press-kit trees where both parent directory and
-            // child filenames use the ordinal scheme.  No oracle data, payload hashes or lexical
-            // ranking participate; exact size/time and uniqueness are still required.
+            // Each directory or leaf may use an ordinary ISO projection or a three-character folded prefix plus
+            // the hexadecimal one-based ordinal among all siblings. Require exact size, timestamp and uniqueness.
             foreach (SkeletonContentEntry entry in requiredEntries
                          .Where(entry => !matches.ContainsKey(entry.Path))
                          .Where(entry => (entry.IsoFileFlags & 0x04) == 0)
@@ -2063,7 +2038,8 @@ public sealed partial class SkeletonResurrectionService
                     .Where(candidate => entry.RecordingTime is not DateTimeOffset timestamp ||
                                         SourceTimestampMatchesDicRecordingTime(candidate, timestamp))
                     .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                        targetAliases.Any(target => Prefix3HexOrdinalPathProjectsToTarget(directory, relative, target)))
+                                        targetAliases.Any(target => Prefix3HexOrdinalPathProjectsToTarget(directory, relative, target,
+                                            primoLiteralPrefix: ordinalPolicy.LiteralSpacePrefix, allowShortPrefix: ordinalPolicy.AllowShortPrefix)))
                     .GroupBy(candidate => candidate.FullName, GetPathComparer())
                     .Select(group => group.First())
                     .ToArray();
@@ -2073,146 +2049,19 @@ public sealed partial class SkeletonResurrectionService
 
                 FileInfo selected = candidates[0];
                 matches[entry.Path] = new SkeletonSourceMatch(entry, selected.FullName, string.Empty, false,
-                    "DICSimulator PREFIX3_HEX_ORDINAL_PATH_CHAIN", relativePaths[selected.FullName]);
+                    ordinalMatchMethod, relativePaths[selected.FullName]);
                 ClaimSource(selected, entry);
                 simulatorRuleProgress = true;
             }
 
-            // Learn a local affine relationship between a primary ~N index and a terminal
-            // decimal number in the long source filename. At least two already-proven members
-            // of the same parent+extension+collision family must independently agree on one
-            // constant delta. The predicted member must then be unique by parent/size/time.
-            var unresolvedAliasEntries = requiredEntries
-                .Where(entry => !matches.ContainsKey(entry.Path))
-                .Where(entry => (entry.IsoFileFlags & 0x04) == 0)
-                .Where(entry => TryGetTildeAliasInfo(entry, out _, out _, out _, out _))
-                .ToArray();
+            // Learned ordinal/lexical ranks do not independently prove identity.
+            // Do not let provisional family claims seed later parent mappings.
 
-            foreach (SkeletonContentEntry unresolved in unresolvedAliasEntries)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!TryGetTildeAliasInfo(unresolved, out string targetParent, out string familyKey,
-                        out int targetAliasIndex, out string targetExtension))
-                    continue;
-
-                var anchors = matches.Values
-                    .Where(match => TryGetTildeAliasInfo(match.Entry, out string anchorParent, out string anchorFamily,
-                                      out int anchorAliasIndex, out string anchorExtension) &&
-                                    anchorParent.Equals(targetParent, StringComparison.OrdinalIgnoreCase) &&
-                                    anchorFamily.Equals(familyKey, StringComparison.OrdinalIgnoreCase) &&
-                                    anchorExtension.Equals(targetExtension, StringComparison.OrdinalIgnoreCase) &&
-                                    !string.IsNullOrWhiteSpace(match.SourceRelativePath))
-                    .Select(match => new
-                    {
-                        Match = match,
-                        AliasIndex = GetTildeAliasIndex(match.Entry),
-                        Terminal = TryGetTerminalNumber(GetDicFilename(match.SourceRelativePath!), out int terminal) ? terminal : (int?)null
-                    })
-                    .Where(anchor => anchor.AliasIndex is not null && anchor.Terminal is not null)
-                    .ToArray();
-
-                int[] deltas = anchors.Select(anchor => anchor.AliasIndex!.Value - anchor.Terminal!.Value).ToArray();
-                if (deltas.Length >= 2 && deltas.Distinct().Count() == 1)
-                {
-                    int wantedTerminal = targetAliasIndex - deltas[0];
-                    if (bySize.TryGetValue(unresolved.DataLength, out List<FileInfo>? sameSize))
-                    {
-                        FileInfo[] candidates = sameSize
-                            .Where(candidate => SourceAvailableForEntry(candidate, unresolved))
-                            .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                                JolietParentProjectsToIsoParent(GetDicParentPath(relative), targetParent))
-                            .Where(candidate => unresolved.RecordingTime is not DateTimeOffset timestamp ||
-                                                SourceTimestampMatchesDicRecordingTime(candidate, timestamp))
-                            .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                                SourceMatchesAliasFamily(GetDicFilename(relative), familyKey, targetExtension) &&
-                                                TryGetTerminalNumber(GetDicFilename(relative), out int terminal) && terminal == wantedTerminal)
-                            .GroupBy(candidate => candidate.FullName, GetPathComparer())
-                            .Select(group => group.First())
-                            .ToArray();
-                        if (candidates.Length == 1)
-                        {
-                            FileInfo selected = candidates[0];
-                            matches[unresolved.Path] = new SkeletonSourceMatch(unresolved, selected.FullName, string.Empty, false,
-                                "DICSimulator AFFINE_ALIAS_INDEX_FROM_PROVEN_FAMILY", relativePaths[selected.FullName]);
-                            ClaimSource(selected, unresolved);
-                            simulatorRuleProgress = true;
-                            continue;
-                        }
-                    }
-                }
-
-                // Alternative locally learned rule: rank compatible source long names lexically and
-                // learn one constant (~N - lexical rank) from >=2 proven siblings. Every anchor must
-                // agree. This is intentionally local to one collision family and mapped parent.
-                FileInfo[] familySources = files
-                    .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                        JolietParentProjectsToIsoParent(GetDicParentPath(relative), targetParent) &&
-                                        SourceMatchesAliasFamily(GetDicFilename(relative), familyKey, targetExtension))
-                    .GroupBy(candidate => candidate.FullName, GetPathComparer())
-                    .Select(group => group.First())
-                    .OrderBy(candidate => GetDicFilename(relativePaths[candidate.FullName]), StringComparer.OrdinalIgnoreCase)
-                    .ThenBy(candidate => GetDicFilename(relativePaths[candidate.FullName]), StringComparer.Ordinal)
-                    .ToArray();
-                if (familySources.Length < 2)
-                    continue;
-
-                var rankDeltas = new List<int>();
-                foreach (var anchor in matches.Values)
-                {
-                    if (!TryGetTildeAliasInfo(anchor.Entry, out string anchorParent, out string anchorFamily,
-                            out int anchorAliasIndex, out string anchorExtension) ||
-                        !anchorParent.Equals(targetParent, StringComparison.OrdinalIgnoreCase) ||
-                        !anchorFamily.Equals(familyKey, StringComparison.OrdinalIgnoreCase) ||
-                        !anchorExtension.Equals(targetExtension, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    int sourceRank = Array.FindIndex(familySources, candidate =>
-                        GetPathComparer().Equals(Path.GetFullPath(candidate.FullName), Path.GetFullPath(anchor.SourcePath)));
-                    if (sourceRank >= 0)
-                        rankDeltas.Add(anchorAliasIndex - (sourceRank + 1));
-                }
-                if (rankDeltas.Count < 2 || rankDeltas.Distinct().Count() != 1)
-                    continue;
-
-                // v0.7.92: interpolation only, never extrapolation. Two anchors that both
-                // lie before (or both after) an unresolved member do not prove lexical ordering
-                // beyond the observed interval. This blocks the Wall Street Tycoon cascade while
-                // preserving bracketed holes in otherwise proven local families.
-                int[] anchorAliasIndices = matches.Values
-                    .Where(anchor => TryGetTildeAliasInfo(anchor.Entry, out string anchorParent, out string anchorFamily,
-                                      out int anchorAliasIndex, out string anchorExtension) &&
-                                    anchorParent.Equals(targetParent, StringComparison.OrdinalIgnoreCase) &&
-                                    anchorFamily.Equals(familyKey, StringComparison.OrdinalIgnoreCase) &&
-                                    anchorExtension.Equals(targetExtension, StringComparison.OrdinalIgnoreCase) &&
-                                    !string.IsNullOrWhiteSpace(anchor.SourceRelativePath))
-                    .Select(anchor => GetTildeAliasIndex(anchor.Entry))
-                    .Where(index => index is not null)
-                    .Select(index => index!.Value)
-                    .Distinct()
-                    .ToArray();
-                if (!anchorAliasIndices.Any(index => index < targetAliasIndex) ||
-                    !anchorAliasIndices.Any(index => index > targetAliasIndex))
-                    continue;
-
-                int predictedRank = targetAliasIndex - rankDeltas[0];
-                if (predictedRank < 1 || predictedRank > familySources.Length)
-                    continue;
-                FileInfo predicted = familySources[predictedRank - 1];
-                if (predicted.Length != unresolved.DataLength || !SourceAvailableForEntry(predicted, unresolved) ||
-                    (unresolved.RecordingTime is DateTimeOffset expectedTime && !SourceTimestampMatchesDicRecordingTime(predicted, expectedTime)))
-                    continue;
-
-                matches[unresolved.Path] = new SkeletonSourceMatch(unresolved, predicted.FullName, string.Empty, false,
-                    "DICSimulator LEXICAL_ALIAS_RANK_FROM_PROVEN_FAMILY", relativePaths[predicted.FullName]);
-                ClaimSource(predicted, unresolved);
-                simulatorRuleProgress = true;
-            }
-
-            // v0.8.9: once stronger mappings have proved that this disc actually uses the
-            // Windows NT checksum-form 8.3 namespace, an exact RtlGenerate8dot3Name leaf is
-            // strong enough to cross an unresolved parent alias.  This is deliberately a
-            // disc-profile rule: without an earlier proven hashed-8.3 mapping it does not run.
-            // Exact size, compatible DIC timestamp, source availability and one surviving
-            // candidate are still mandatory.
+            // Once stronger mappings have proved that this disc actually uses the Windows NT checksum-form 8.3
+            // namespace, an exact RtlGenerate8dot3Name leaf is strong enough to cross an unresolved parent alias.
+            // This is deliberately a disc-profile rule: without an earlier proven hashed-8.3 mapping it does not
+            // run. Exact size, compatible DIC timestamp, source availability and one surviving candidate are
+            // still mandatory.
             bool provenWindows83Profile = matches.Values.Any(match =>
                 match.MatchMethod.Equals("DICSimulator WINDOWS_NT_HASHED_83_EXACT", StringComparison.OrdinalIgnoreCase) ||
                 match.MatchMethod.Equals("DICSimulator WINDOWS_NT_HASHED_83_PATH_CHAIN_EXACT", StringComparison.OrdinalIgnoreCase) ||
@@ -2260,67 +2109,26 @@ public sealed partial class SkeletonResurrectionService
                 }
             }
 
-            // v0.8.9: a proved child mapping also proves its parent-directory correspondence.
-            // Rebuild that parent map after every progress pass and retry unresolved children
-            // inside mutual-unique parent pairs.  This is the important fixpoint behaviour: a
-            // newly proven folder can immediately unlock siblings that were previously blocked
-            // by an opaque ISO9660 directory alias.
+            // A proved child mapping also proves its parent-directory correspondence. Rebuild that parent map
+            // after every progress pass and retry unresolved children inside mutual-unique parent pairs. This is
+            // the important fixpoint behaviour: a newly proven folder can immediately unlock siblings that were
+            // previously blocked by an opaque ISO9660 directory alias.
             Dictionary<string, string> provenParents = BuildProvenParentMap();
-            foreach (SkeletonContentEntry entry in requiredEntries
-                         .Where(entry => !matches.ContainsKey(entry.Path))
-                         .Where(entry => (entry.IsoFileFlags & 0x04) == 0)
-                         .Where(entry => entry.RecordingTime is not null)
-                         .ToArray())
+            foreach (var literalMatch in MatchProvenParentLiteralFiles(inspection, matches, files,
+                         relativePaths, provenParents, masteringNamingProfile, cancellationToken))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                string targetParent = GetPrimaryIsoParent(entry);
-                if (!provenParents.TryGetValue(targetParent, out string? sourceParent) ||
-                    !bySize.TryGetValue(entry.DataLength, out List<FileInfo>? sameSize) ||
-                    entry.RecordingTime is not DateTimeOffset expectedTime)
-                    continue;
-
-                FileInfo[] parentCandidates = sameSize
-                    .Where(candidate => SourceAvailableForEntry(candidate, entry))
-                    .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                        GetDicParentPath(relative).Equals(sourceParent, StringComparison.OrdinalIgnoreCase))
-                    .Where(candidate => SourceTimestampMatchesDicRecordingTime(candidate, expectedTime))
-                    .GroupBy(candidate => candidate.FullName, GetPathComparer())
-                    .Select(group => group.First())
-                    .ToArray();
-
-                if (parentCandidates.Length == 1)
-                {
-                    FileInfo selected = parentCandidates[0];
-                    matches[entry.Path] = new SkeletonSourceMatch(entry, selected.FullName, string.Empty, false,
-                        "DICSimulator PROVEN_PARENT_RESCAN_SIZE_TIMESTAMP", relativePaths[selected.FullName]);
-                    ClaimSource(selected, entry);
-                    simulatorRuleProgress = true;
-                    continue;
-                }
-
-                // If size+timestamp still leaves siblings, apply only the narrow local ~N
-                // family-prefix relation already used by the conservative alias matcher.  It
-                // may break a tie, but it may not infer lexical ~N ordering.
-                if (!TryGetTildeAliasInfo(entry, out _, out string familyKey, out _, out string extension))
-                    continue;
-                FileInfo[] aliasCandidates = parentCandidates
-                    .Where(candidate => relativePaths.TryGetValue(candidate.FullName, out string? relative) &&
-                                        SourceMatchesAliasFamily(GetDicFilename(relative), familyKey, extension))
-                    .ToArray();
-                if (aliasCandidates.Length != 1)
-                    continue;
-
-                FileInfo aliasSelected = aliasCandidates[0];
-                matches[entry.Path] = new SkeletonSourceMatch(entry, aliasSelected.FullName, string.Empty, false,
-                    "DICSimulator PROVEN_PARENT_STRICT_ALIAS_SIZE_TIMESTAMP", relativePaths[aliasSelected.FullName]);
-                ClaimSource(aliasSelected, entry);
+                ClaimSource(new FileInfo(literalMatch.SourcePath), literalMatch.Entry);
+                simulatorRuleProgress = true;
+            }
+            foreach (var timestampMatch in MatchProvenParentTimestampFiles(inspection, matches, files,
+                         relativePaths, provenParents, cancellationToken))
+            {
+                ClaimSource(new FileInfo(timestampMatch.SourcePath), timestampMatch.Entry);
                 simulatorRuleProgress = true;
             }
 
-            // Last-resort residual elimination.  After every stronger rule has consumed what it
-            // can, permit size+timestamp alone only when the remaining relation is mutual-unique:
-            // this target has one eligible unused source and that source fits one unresolved
-            // target.  No filename, directory order or oracle information participates.
+            // Require mutual uniqueness by size and timestamp across the full source and target sets before
+            // removing claimed entries.
             SkeletonContentEntry[] residualTargets = requiredEntries
                 .Where(entry => !matches.ContainsKey(entry.Path))
                 .Where(entry => (entry.IsoFileFlags & 0x04) == 0)
@@ -2334,20 +2142,18 @@ public sealed partial class SkeletonResurrectionService
                     continue;
 
                 FileInfo[] candidates = sameSize
-                    .Where(candidate => SourceAvailableForEntry(candidate, entry))
                     .Where(candidate => SourceTimestampMatchesDicRecordingTime(candidate, expectedTime))
                     .GroupBy(candidate => candidate.FullName, GetPathComparer())
                     .Select(group => group.First())
                     .ToArray();
-                if (candidates.Length != 1)
+                if (candidates.Length != 1 || !SourceAvailableForEntry(candidates[0], entry))
                     continue;
 
                 FileInfo selected = candidates[0];
-                int reverseCompatibleTargets = residualTargets.Count(other =>
-                    !matches.ContainsKey(other.Path) &&
+                int reverseCompatibleTargets = requiredEntries.Count(other =>
+                    (other.IsoFileFlags & 4) == 0 &&
                     other.DataLength == selected.Length &&
                     other.RecordingTime is DateTimeOffset otherTime &&
-                    SourceAvailableForEntry(selected, other) &&
                     SourceTimestampMatchesDicRecordingTime(selected, otherTime));
                 if (reverseCompatibleTargets != 1)
                     continue;
@@ -2443,6 +2249,48 @@ public sealed partial class SkeletonResurrectionService
             MountedDiscJolietPathService.TryRead(directory, cancellationToken);
         MountedDiscJolietPathService.EnrichMatches(matches, mountedDiscJolietPaths);
 
+        MatchCompactedCollisionFamilies(inspection, matches, files, relativePaths, cancellationToken);
+        MatchCompleteTruncatedLiteralParents(inspection, matches, files, relativePaths, BuildProvenParentMap());
+        MatchClosedLiteralAliasPairs(inspection, matches, files, relativePaths, BuildProvenParentMap());
+        MatchProvenNumericAliasRanks(inspection, matches, files, relativePaths, BuildProvenParentMap(), cancellationToken);
+        MatchEquivalentDicPayloads(inspection, matches, files, relativePaths, BuildProvenParentMap(), cancellationToken);
+        MatchCompleteOpaqueAliasParents(inspection, matches, files, relativePaths, cancellationToken);
+
+        // Earlier payload projection may already have matched a hexadecimal
+        // ordinal alias by unique size. Revalidate its full path against the real
+        // sibling counter before treating the long name as Joliet identity evidence.
+        foreach (string key in matches.Keys.ToArray())
+        {
+            SkeletonSourceMatch match = matches[key];
+            if (match.Entry.SpecialKind != SkeletonSpecialKind.None || string.IsNullOrWhiteSpace(match.SourceRelativePath) ||
+                DicLogImportService.MatchMethodProvesJolietIdentity(match.MatchMethod)) continue;
+            string[] aliases = GetDicEntryAliases(match.Entry).Select(NormalizeDicRelativePath).ToArray();
+            if (!aliases.Any(alias => alias.Split('/').Any(component => Regex.IsMatch(component,
+                    @"^[A-Z0-9_]{0,3}_[0-9A-F]{4}(?:\.[^.]+)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)))) continue;
+            if (new FileInfo(match.SourcePath).Length == match.Entry.DataLength &&
+                aliases.Any(alias => Prefix3HexOrdinalPathProjectsToTarget(directory, match.SourceRelativePath, alias,
+                    primoLiteralPrefix: ordinalPolicy.LiteralSpacePrefix, allowShortPrefix: ordinalPolicy.AllowShortPrefix)))
+                matches[key] = match with { MatchMethod = ordinalMatchMethod };
+        }
+
+        // Zero-byte files have no payload to hash, but a proven parent and unique
+        // residual zero-byte identity can supply a Joliet name, including a hashed
+        // primary alias. Keep it as an identity-only match so spelling retries can
+        // revisit suffixes removed by Windows without queueing any payload.
+        var zeroSources = files.Where(file => file.Length == 0 && relativePaths.ContainsKey(file.FullName)).ToArray();
+        var zeroPaths = zeroSources.Select(file => "/" + NormalizeDicRelativePath(relativePaths[file.FullName])).ToArray();
+        foreach (var entry in zeroLengthEntries.Where(entry => !matches.ContainsKey(entry.Path)))
+        {
+            string? path = DicLogImportService.TryResolveZeroLengthJolietPath(entry.IsoOriginalPath ?? entry.Path,
+                inspection.Entries, matches, zeroPaths);
+            if (path is null) continue;
+            FileInfo? file = zeroSources.SingleOrDefault(file =>
+                ("/" + NormalizeDicRelativePath(relativePaths[file.FullName])).Equals(path, StringComparison.Ordinal));
+            if (file is not null)
+                matches[entry.Path] = new(entry, file.FullName, string.Empty, false,
+                    "Same-directory unique zero-byte source identity + proven Joliet parent", relativePaths[file.FullName]);
+        }
+
         progress?.Report(new SkeletonSourceScanProgress(
             requiredEntries.Length,
             requiredEntries.Length,
@@ -2450,6 +2298,9 @@ public sealed partial class SkeletonResurrectionService
             requiredEntries.Length,
             string.Empty));
 
+        RecheckWeakEquivalentDicIdentities(matches, files, relativePaths, cancellationToken);
+        RevalidateWindowsHashedDicIdentities(inspection, matches, files, relativePaths, directory, cancellationToken);
+        MatchDicCoveredAllocationPayloads(inspection, matches, directory, cancellationToken);
         return matches;
     }
 

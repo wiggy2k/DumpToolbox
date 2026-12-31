@@ -95,10 +95,7 @@ public partial class MainWindow : Window
 
     private void ApplyApplicationTitle()
     {
-        Version? version = typeof(MainWindow).Assembly.GetName().Version;
-        _applicationTitle = version is { Build: >= 0 }
-            ? $"DumpToolbox {version.Major}.{version.Minor}.{version.Build}"
-            : "DumpToolbox";
+        _applicationTitle = $"DumpToolbox {App.VersionText}";
         Title = _applicationTitle;
     }
 

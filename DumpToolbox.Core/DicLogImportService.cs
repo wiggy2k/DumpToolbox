@@ -16,7 +16,9 @@ public sealed record DicLogSet(
     string? MainErrorPath,
     string? DatPath)
 {
-    public IReadOnlyList<string> ExistingPaths => new[] { VolDescPath, DiscPath, EccEdcPath, MainInfoPath, MainErrorPath, DatPath }
+    public IReadOnlyList<string> ExistingPaths => new[] { VolDescPath, DiscPath, EccEdcPath, MainInfoPath, MainErrorPath, DatPath,
+            Path.Combine(Directory, BaseName + "_img.cue"), Path.Combine(Directory, BaseName + ".cue"),
+            Path.Combine(Directory, BaseName + "_c2Error.txt"), Path.Combine(Directory, BaseName + "_drive.txt") }
         .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path))
         .Select(path => Path.GetFullPath(path!))
         .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
@@ -210,14 +212,22 @@ public sealed partial class DicLogImportService
         string selectedLogPath,
         IProgress<DicImportProgress>? progress = null,
         CancellationToken cancellationToken = default)
+        => ImportAsync(selectedLogPath, false, progress, cancellationToken);
+
+    public Task<DicImportResult> ImportAsync(
+        string selectedLogPath,
+        bool allowSectorOnly,
+        IProgress<DicImportProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
-        return Task.Run(() => ImportCore(selectedLogPath, progress, cancellationToken), cancellationToken);
+        return Task.Run(() => ImportCore(selectedLogPath, progress, cancellationToken, allowSectorOnly), cancellationToken);
     }
 
     private DicImportResult ImportCore(
         string selectedLogPath,
         IProgress<DicImportProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSectorOnly)
     {
         DicLogSet logs = Discover(selectedLogPath);
         var warnings = new List<string>();
@@ -227,8 +237,15 @@ public sealed partial class DicLogImportService
 
         progress?.Report(new DicImportProgress("Parsing", 0, 1, "Reading volume descriptor log"));
         DicVolumeInfo volume = ParseVolumeDescription(logs.VolDescPath, cancellationToken);
-        if (volume.Files.Count == 0)
-            throw new InvalidOperationException("No recoverable file extents were found in the DIC volume descriptor log.");
+        Dictionary<long, byte[]>? fallbackMetadata = null;
+        if (volume.Files.Count == 0 && logs.MainInfoPath is not null)
+        {
+            fallbackMetadata = ParseMainInfoMetadata(logs.MainInfoPath, cancellationToken);
+            volume = TryUseLoggedJolietFiles(volume, fallbackMetadata, warnings, cancellationToken);
+        }
+        bool sectorOnly = volume.Files.Count == 0;
+        if (sectorOnly && !allowSectorOnly)
+            throw new InvalidOperationException("No recoverable primary file extents or complete logged Joliet directory tree were found in the DIC logs.");
 
         if (volume.PathsReconstructedFromIdentifiers > 0)
         {
@@ -241,7 +258,19 @@ public sealed partial class DicLogImportService
         DicDiscInfo disc = logs.DiscPath is null
             ? new DicDiscInfo()
             : ParseDiscInfo(logs.DiscPath, cancellationToken);
+        if (logs.MainInfoPath is not null)
+        {
+            var mainInfoDisc = ParseDiscInfo(logs.MainInfoPath, cancellationToken);
+            if (disc.Tracks.Count == 0) disc.Tracks.AddRange(mainInfoDisc.Tracks);
+            if (disc.ImageCrc32 is null && disc.ImageMd5 is null && disc.ImageSha1 is null)
+            {
+                disc.ImageSize ??= mainInfoDisc.ImageSize;
+                disc.ImageCrc32 = mainInfoDisc.ImageCrc32; disc.ImageMd5 = mainInfoDisc.ImageMd5; disc.ImageSha1 = mainInfoDisc.ImageSha1;
+            }
+        }
 
+        var dataTrackTarget = SelectDataTrackTarget(logs, disc, volume, cancellationToken);
+        long? nativeDataStart = dataTrackTarget is { SectorSize: RawSectorSize, StartLba: > 0 } ? dataTrackTarget.StartLba : null;
         DicEccEdcParseResult primaryEccEdc = logs.EccEdcPath is null
             ? new DicEccEdcParseResult(
                 new Dictionary<long, DicSectorLayout>(),
@@ -256,10 +285,41 @@ public sealed partial class DicLogImportService
                 0,
                 null,
                 Fill55ExceptHeaderCount: 0)
-            : ParseEccEdc(logs.EccEdcPath, cancellationToken);
+            : ParseEccEdcWithDataBoundary(logs.EccEdcPath, cancellationToken, nativeDataStart);
         Dictionary<long, DicSectorLayout> sectorLayouts = primaryEccEdc.Layouts;
+        if (sectorOnly)
+        {
+            var rawTarget = logs.DatPath is null ? null : TryParseDatImageInfo(logs.DatPath, sectorLayouts.Count, cancellationToken);
+            if (sectorLayouts.Count == 0 || sectorLayouts.Keys.Min() != 0 || sectorLayouts.Keys.Max() != sectorLayouts.Count - 1 ||
+                rawTarget?.SectorSize != RawSectorSize || rawTarget.Size != checked((long)sectorLayouts.Count * RawSectorSize))
+                throw new InvalidOperationException("Sector-only log recovery requires a complete EccEdc map corroborated by the raw-track DAT size.");
+            warnings.Add("Sector-only import: no recoverable filesystem tree. Using complete EccEdc and DAT evidence for raw-sector repairs; file-based rebuilding is disabled.");
+        }
 
-        long sectorCount = ResolveSectorCount(volume, disc, sectorLayouts);
+        long sectorCount = sectorOnly ? sectorLayouts.Count : ResolveSectorCount(volume, disc, sectorLayouts);
+        // A filesystem may declare more logical blocks than the captured track.
+        // A complete physical map corroborated by the native DAT fixes image length;
+        // preserve the original volume descriptor rather than extending the track.
+        if (!disc.IsDvd && sectorLayouts.Count > 0 && logs.DatPath is not null)
+        {
+            var physicalDat = TryParseDatImageInfo(logs.DatPath, sectorLayouts.Count, cancellationToken);
+            long physicalCount = sectorLayouts.Count;
+            if (physicalDat?.SectorSize == RawSectorSize &&
+                physicalDat.Size == checked(physicalCount * RawSectorSize) &&
+                (disc.ImageSize is null || disc.ImageSize == physicalDat.Size) &&
+                sectorLayouts.Keys.Min() == 0 && sectorLayouts.Keys.Max() == physicalCount - 1 &&
+                (disc.TrackSectorCount is null || disc.TrackSectorCount == physicalCount) &&
+                (disc.TrackEndLba is null || disc.TrackEndLba < physicalCount) &&
+                disc.Tracks.All(t => t.EndLba is null || t.EndLba < physicalCount) &&
+                volume.MetadataLbas.All(lba => lba < physicalCount) &&
+                volume.Files.All(f => f.ExtentLba >= 0 &&
+                    checked(f.ExtentLba + DivideRoundUp(f.DataLength, CookedSectorSize)) <= physicalCount) &&
+                sectorCount > physicalCount)
+            {
+                warnings.Add($"The complete EccEdc map and DAT prove {physicalCount:N0} raw sectors. The volume declares {volume.VolumeSpaceSize:N0} logical blocks; its original descriptor is preserved without appending unrecorded sectors. All logged file extents remain inside the captured image.");
+                sectorCount = physicalCount;
+            }
+        }
         if (sectorCount <= 0)
             throw new InvalidOperationException("Could not determine the data-track sector count from the DIC logs.");
 
@@ -307,9 +367,16 @@ public sealed partial class DicLogImportService
         // After accepting stronger physical DVD geometry, require DAT evidence to cover that
         // complete proven image rather than only the ISO9660 Volume Space Size.
         dicProvenMinimumSectorCount = sectorCount;
+        string? imageHashEvidencePath = logs.DatPath;
         DicDatImageInfo? datImage = logs.DatPath is null
             ? null
             : TryParseDatImageInfo(logs.DatPath, dicProvenMinimumSectorCount, cancellationToken);
+        if (datImage is null && logs.MainInfoPath is not null)
+        {
+            datImage = TryParseDatImageInfo(logs.MainInfoPath, dicProvenMinimumSectorCount, cancellationToken);
+            if (datImage is not null) imageHashEvidencePath = logs.MainInfoPath;
+            if (datImage is not null) warnings.Add("Original image length/hash evidence was recovered from mainInfo because no unique DAT image record was available.");
+        }
         bool datAccepted = false;
         if (datImage is not null)
         {
@@ -337,7 +404,7 @@ public sealed partial class DicLogImportService
                 disc.ImageMd5 ??= datImage.Md5;
                 disc.ImageSha1 ??= datImage.Sha1;
                 warnings.Add(
-                    $"Loaded original image size/hash evidence from '{Path.GetFileName(logs.DatPath)}': " +
+                    $"Loaded original image size/hash evidence from '{Path.GetFileName(imageHashEvidencePath)}': " +
                     $"{datImage.Name}, {datImage.Size:N0} bytes, CRC32 {datImage.Crc32}, MD5 {datImage.Md5}, SHA1 {datImage.Sha1}.");
 
                 if (datImage.SectorSize == CookedSectorSize)
@@ -426,12 +493,18 @@ public sealed partial class DicLogImportService
                 sectorCount,
                 sectorLayouts,
                 cancellationToken);
-        IReadOnlyDictionary<long, byte[]> dicExactRawSectorOverrides = exactRawSectorEvidence.Sectors;
+        var dicExactRawSectorOverrides = exactRawSectorEvidence.Sectors.ToDictionary(pair => pair.Key, pair => pair.Value);
+        if (!isCooked2048Image && logs.MainInfoPath is not null &&
+            ReadLastSectorCapture(logs.MainInfoPath, sectorCount - 1, cancellationToken) is byte[] lastCapture)
+        {
+            if (dicExactRawSectorOverrides.TryAdd(sectorCount - 1, lastCapture))
+                warnings.Add($"Recovered a complete validated raw Last Sector capture at LBA {sectorCount - 1:N0} from mainInfo; exact framing, payload and protection bytes are retained.");
+        }
 
-        if (dicExactRawSectorOverrides.Count > 0)
+        if (exactRawSectorEvidence.Sectors.Count > 0)
         {
             warnings.Add(
-                $"Detected {dicExactRawSectorOverrides.Count:N0} validated extensionless 2352-byte raw-sector replacement file(s) named by decimal LBA. " +
+                $"Detected {exactRawSectorEvidence.Sectors.Count:N0} validated extensionless 2352-byte raw-sector replacement file(s) named by decimal LBA. " +
                 "These exact recovered sectors outrank generated payloads, donor framing, and 0x55/protection recipes at the same physical positions.");
         }
         if (exactRawSectorEvidence.IgnoredCandidateCount > 0)
@@ -657,7 +730,7 @@ public sealed partial class DicLogImportService
             warnings.Add(
                 $"Detected {duplicateNonAssociatedPaths.Count:N0} normalized ISO 9660 path(s) containing multiple non-associated records " +
                 $"({duplicateNonAssociatedFiles.Length:N0} records total). Different byte lengths do NOT prove that both files were exposed by a mounted filesystem, " +
-                "so these duplicate records require an exact donor. A normal+Associated pair is not affected by this rule: the normal record remains source-matchable and the Associated record is supplied separately by a DumpToolbox ISO Extractor manifest (or an exact donor scan).");
+                "so these records need an exact donor or complete ordinary-file candidates that match every supplied whole-image hash. A normal+Associated pair is not affected by this rule: the normal record remains source-matchable and the Associated record is supplied separately by a DumpToolbox ISO Extractor manifest (or an exact donor scan).");
         }
 
         DicFileRecord[] ordinaryFiles = volume.Files
@@ -785,12 +858,18 @@ public sealed partial class DicLogImportService
                 "Normal file payloads, Multi-Extent files and interleaved files remain recoverable from ordinary extracted files.");
         }
 
-        Dictionary<long, byte[]> metadata = logs.MainInfoPath is null
+        Dictionary<long, byte[]> metadata = fallbackMetadata ?? (logs.MainInfoPath is null
             ? new Dictionary<long, byte[]>()
-            : ParseMainInfoMetadata(logs.MainInfoPath, cancellationToken);
-        NeroSystemAreaRecoveryInfo? neroSystemAreaRecovery = logs.MainInfoPath is null
-            ? null
-            : DetectNeroProjectFromMainInfoLog(logs.MainInfoPath, metadata, cancellationToken);
+            : ParseMainInfoMetadata(logs.MainInfoPath, cancellationToken));
+        var neroCandidates = logs.MainInfoPath is null
+            ? new Dictionary<(string Name, uint Lba, uint Length), string>()
+            : CollectNeroProjectsFromMainInfoLog(logs.MainInfoPath, metadata, cancellationToken);
+        NeroSystemAreaRecoveryInfo? neroSystemAreaRecovery = CreateNeroRecoveryInfo(neroCandidates);
+        NeroNriPayloadRequirement[] neroProjects = neroCandidates
+            .OrderBy(candidate => candidate.Key.Lba)
+            .Select(candidate => new NeroNriPayloadRequirement(
+                candidate.Key.Name, candidate.Key.Lba, candidate.Key.Length, candidate.Value))
+            .ToArray();
         HashSet<long> exactMainInfoLbas = metadata.Keys.ToHashSet();
         int exactMainInfoOutsidePrimaryMetadata = exactMainInfoLbas.Count(lba => !volume.MetadataLbas.Contains(lba));
         if (exactMainInfoOutsidePrimaryMetadata > 0)
@@ -910,7 +989,10 @@ public sealed partial class DicLogImportService
             // descriptors are preserved now; a missing Joliet directory/path-table tree
             // may be synthesized later only after a matched Joliet source folder supplies
             // the names/casing that DIC did not log.
-            ReportIgnoredSupplementaryDescriptors(metadata, warnings);
+            if (fallbackMetadata is not null)
+                warnings.Add("Joliet fallback uses exact logged directory sectors; no replacement primary root or guessed Joliet directory metadata was generated.");
+            else
+                ReportIgnoredSupplementaryDescriptors(metadata, warnings);
         }
 
         IReadOnlyList<SkeletonContentEntry> entries = BuildContentEntries(
@@ -919,6 +1001,8 @@ public sealed partial class DicLogImportService
             defaultMode,
             sectorCount,
             warnings);
+
+        entries = AddRequiredNeroProjectEntries(entries, neroProjects, exactMainInfoLbas, sectorCount);
 
         IReadOnlyList<DicFileSlackRegion> slackRegions = FindFileTailSlackRegions(
             entries,
@@ -1022,6 +1106,8 @@ public sealed partial class DicLogImportService
                 "These regions are donor-capable but do not block a best-effort rebuild; the original whole-image hashes remain the final authority.");
         }
 
+        ReportProtectedFileCoverage(logs.DiscPath, entries, coverageAudit, warnings, cancellationToken);
+
         int reportedLbaDiffersFromPhysicalCount = sectorLayouts.Count(pair => pair.Value.ReportedLba != pair.Key);
         int badMsfLoggedCount = sectorLayouts.Count(pair => pair.Value.HasBadMsf || pair.Value.SummaryBadMsf);
         int invalidSyncLoggedCount = sectorLayouts.Count(pair =>
@@ -1063,6 +1149,40 @@ public sealed partial class DicLogImportService
             warnings.Add($"The EccEdc map contains {unequalXaSubheaderCount:N0} Mode 2 sector(s) whose two XA subheader copies differ. DumpToolbox will preserve all eight logged subheader bytes independently instead of normalizing the copies.");
 
         string skeletonPath = Path.Combine(logs.Directory, logs.BaseName + "_DIC_skeleton.bin");
+        long skeletonStartLba = 0;
+        if (dataTrackTarget is not null)
+        {
+            skeletonStartLba = dataTrackTarget.StartLba;
+            long end = checked(skeletonStartLba + dataTrackTarget.Size / dataTrackTarget.SectorSize);
+            if (skeletonStartLba > int.MaxValue || entries.Any(entry => entry.RequiresSource && entry.DataLength > 0 &&
+                    (entry.Extents is { Count: > 0 }
+                        ? entry.Extents.Any(e => e.ExtentLba < skeletonStartLba || e.ExtentLba + (e.PhysicalSectorCount > 0 ? e.PhysicalSectorCount : DivideRoundUp(e.DataLength, e.ContainsMode2Form2 ? 2324 : CookedSectorSize)) > end)
+                        : entry.ExtentLba < skeletonStartLba || entry.ExtentLba + (entry.PhysicalSectorCount > 0 ? entry.PhysicalSectorCount : DivideRoundUp(entry.DataLength, entry.ContainsMode2Form2 ? 2324 : CookedSectorSize)) > end)))
+                throw new InvalidDataException("The selected data-track DAT range does not contain every required filesystem payload.");
+            sectorCount = end;
+            isCooked2048Image = dataTrackTarget.SectorSize == CookedSectorSize;
+            disc.ImageSize = dataTrackTarget.Size;
+            disc.ImageCrc32 = dataTrackTarget.Crc32; disc.ImageMd5 = dataTrackTarget.Md5; disc.ImageSha1 = dataTrackTarget.Sha1;
+            // An empty file's recorded address is metadata, not a physical payload
+            // range. Keep it even when the mastering tool used an out-of-track ID.
+            entries = entries.Where(entry => !entry.IsSpecial && entry.DataLength == 0 ||
+                entry.ExtentLba >= skeletonStartLba && entry.ExtentLba < end).ToArray();
+            donorRequirements = donorRequirements.Where(r => r.ExtentLba < end && r.ExtentLba + r.PhysicalSectorCount > skeletonStartLba)
+                .Select(r =>
+                {
+                    long start = Math.Max(r.ExtentLba, skeletonStartLba), count = Math.Min(end, r.ExtentLba + r.PhysicalSectorCount) - start;
+                    return r with { ExtentLba = checked((uint)start), PhysicalSectorCount = count,
+                        DataLength = Math.Min(r.DataLength, count * (r.RequiresRawDonor ? RawSectorSize : CookedSectorSize)) };
+                }).ToArray();
+            coverageAudit = coverageAudit.Where(c => c.StartLba is null || c.StartLba < end && c.EndLba >= skeletonStartLba)
+                .Select(c => c.StartLba is null ? c : c with { StartLba = Math.Max(c.StartLba.Value, skeletonStartLba),
+                    EndLba = Math.Min(c.EndLba ?? end - 1, end - 1), ByteCount = Math.Min(c.ByteCount,
+                        (Math.Min(c.EndLba ?? end - 1, end - 1) - Math.Max(c.StartLba.Value, skeletonStartLba) + 1) * dataTrackTarget.SectorSize) }).ToArray();
+            mode0LoggedCount = sectorLayouts.Count(p => p.Key >= skeletonStartLba && p.Key < end && p.Value.Mode == 0);
+            audioLoggedCount = sectorLayouts.Count(p => p.Key >= skeletonStartLba && p.Key < end && p.Value.IsAudio);
+            unknownLoggedCount = sectorLayouts.Count(p => p.Key >= skeletonStartLba && p.Key < end && p.Value.IsUnknown);
+            warnings.Add($"Data track {dataTrackTarget.Number:00} selected from CUE/disc logs; '{Path.GetFileName(dataTrackTarget.EvidencePath)}' record '{dataTrackTarget.Name}' supplies its exact {dataTrackTarget.Size:N0}-byte length and hashes. Only LBA {skeletonStartLba:N0}-{end - 1:N0} is synthesized; audio tracks are excluded.");
+        }
         int mode1Count;
         int mode2Form1Count;
         int mode2Form2Count;
@@ -1073,7 +1193,8 @@ public sealed partial class DicLogImportService
                 sectorCount,
                 metadata,
                 progress,
-                cancellationToken);
+                cancellationToken,
+                firstLba: skeletonStartLba);
             mode1Count = 0;
             mode2Form1Count = 0;
             mode2Form2Count = 0;
@@ -1094,7 +1215,8 @@ public sealed partial class DicLogImportService
                 cancellationToken,
                 out mode1Count,
                 out mode2Form1Count,
-                out mode2Form2Count);
+                out mode2Form2Count,
+                firstLba: skeletonStartLba);
         }
 
         if (mode2Form2Count > 0)
@@ -1135,8 +1257,8 @@ public sealed partial class DicLogImportService
             logs.VolDescPath,
             isCooked2048Image ? SkeletonImageKind.Cooked2048 : SkeletonImageKind.Raw2352,
             isCooked2048Image ? CookedSectorSize : RawSectorSize,
-            0,
-            sectorCount,
+            checked((int)skeletonStartLba),
+            sectorCount - skeletonStartLba,
             entries,
             volume.VolumeIdentifier,
             entries.Count(e => e.RequiresSource),
@@ -1159,7 +1281,19 @@ public sealed partial class DicLogImportService
             volume.SupplementaryDirectoryHints,
             hfsPartitions)
         {
-            NeroSystemAreaRecovery = neroSystemAreaRecovery
+            NeroSystemAreaRecovery = neroSystemAreaRecovery,
+            DicNativePostVolumeXaHeaders = isCooked2048Image || skeletonStartLba != 0
+                ? new Dictionary<long, byte[]>()
+                : BuildNativePostVolumeXaHeaders(eccEdc, volume.VolumeSpaceSize, sectorCount),
+            DicNativeZeroXaEofHeaders = isCooked2048Image || skeletonStartLba != 0
+                ? new Dictionary<long, byte[]>()
+                : BuildNativeZeroXaEofHeaders(eccEdc, entries, sectorCount),
+            DicLoggedFill55ExceptHeaderLbas = isCooked2048Image ? new HashSet<long>() : eccEdc.ExplicitFill55PhysicalLbas.ToHashSet(),
+            DicBlockIndicatorLbas = isCooked2048Image ? new HashSet<long>() : sectorLayouts
+                .Where(p => p.Value.HasBlockIndicators).Select(p => p.Key).ToHashSet(),
+            DicNeroProjects = neroProjects,
+            DicMode1ReservedOverrides = isCooked2048Image ? new Dictionary<long, byte[]>() : sectorLayouts.Where(p => p.Value.Mode == 1 && p.Value.Mode1ReservedBytes is { Length: 8 }).ToDictionary(p => p.Key, p => p.Value.Mode1ReservedBytes!),
+            DicSectorOnlyImport = sectorOnly
         };
 
         progress?.Report(new DicImportProgress("Complete", sectorCount, sectorCount, "DIC synthetic skeleton ready"));

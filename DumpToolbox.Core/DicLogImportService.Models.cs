@@ -65,12 +65,17 @@ public sealed partial class DicLogImportService
         string? OriginalPath = null,
         bool SupplementaryOnlyZeroLengthAlias = false,
         byte[]? SystemUse = null,
-        byte[]? RawRecordingTime = null);
+        byte[]? RawRecordingTime = null,
+        byte IdentifierPadding = 0)
+    {
+        public string? RawFileIdentifier { get; init; }
+    }
 
     private sealed class DicFileRecordBuilder
     {
         public string FullPath { get; set; } = string.Empty;
         public string FileIdentifier { get; set; } = string.Empty;
+        public int? FileIdentifierLength { get; set; }
         public long ExtentLba { get; set; } = -1;
         public long DataLength { get; set; } = -1;
         public IsoDirectoryRecordFlags Flags { get; set; }
@@ -86,7 +91,8 @@ public sealed partial class DicLogImportService
         long LinkTableLba,
         int ReservedSectorCount,
         IReadOnlyList<uint> PrimaryDirectoryExtents,
-        IReadOnlyDictionary<uint, uint>? ExistingJolietByPrimary = null);
+        IReadOnlyDictionary<uint, uint>? ExistingJolietByPrimary = null,
+        bool Mode2Form1 = false);
 
     private sealed class JolietDirectoryNode
     {
@@ -101,13 +107,17 @@ public sealed partial class DicLogImportService
             SelfRecordingTime = metadata.SelfRecordingTime ?? metadata.RecordingTime;
             SelfSystemUse = metadata.SelfSystemUse ?? metadata.SystemUse;
             SelfRawRecordingTime = metadata.SelfRawRecordingTime ?? metadata.RawRecordingTime;
+            SelfFlags = metadata.SelfFlags ?? (byte)IsoDirectoryRecordFlags.Directory;
             ParentLinkRecordingTime = metadata.ParentLinkRecordingTime ?? (parent?.SelfRecordingTime ?? SelfRecordingTime);
             ParentLinkSystemUse = metadata.ParentLinkSystemUse ?? (parent?.SelfSystemUse ?? SelfSystemUse);
             ParentLinkRawRecordingTime = metadata.ParentLinkRawRecordingTime ?? (parent?.SelfRawRecordingTime ?? SelfRawRecordingTime);
+            ParentLinkFlags = metadata.ParentLinkFlags ?? (byte)IsoDirectoryRecordFlags.Directory;
+            ParentLinkDataLength = metadata.ParentLinkDataLength;
             PrimaryExtentLba = metadata.PrimaryExtentLba;
             PrimaryDataLength = metadata.PrimaryDataLength;
             PrimaryPath = metadata.PrimaryPath;
             PrimaryRecordOrder = metadata.PrimaryRecordOrder;
+            IdentifierPadding = metadata.IdentifierPadding ?? 0;
         }
 
         public string Name { get; }
@@ -119,16 +129,20 @@ public sealed partial class DicLogImportService
         public byte[]? RawRecordingTime { get; }
         // Internal "." metadata.
         public DateTimeOffset SelfRecordingTime { get; }
+        public byte SelfFlags { get; }
         public byte[]? SelfSystemUse { get; set; }
         public byte[]? SelfRawRecordingTime { get; }
         // Internal ".." metadata as mastered in this directory.
-        public DateTimeOffset ParentLinkRecordingTime { get; }
+        public DateTimeOffset ParentLinkRecordingTime { get; set; }
+        public byte ParentLinkFlags { get; }
+        public long? ParentLinkDataLength { get; }
         public byte[]? ParentLinkSystemUse { get; set; }
-        public byte[]? ParentLinkRawRecordingTime { get; }
+        public byte[]? ParentLinkRawRecordingTime { get; set; }
         public long? PrimaryExtentLba { get; }
         public long? PrimaryDataLength { get; }
         public string? PrimaryPath { get; }
         public int PrimaryRecordOrder { get; }
+        public byte IdentifierPadding { get; }
         public Dictionary<string, JolietDirectoryNode> Children { get; } = new(StringComparer.Ordinal);
         public List<JolietFileNode> Files { get; } = new();
         public long ExtentLba { get; set; }
@@ -136,8 +150,8 @@ public sealed partial class DicLogImportService
         public int DirectoryNumber { get; set; }
     }
 
-    private sealed record JolietFileNode(string Name, long ExtentLba, long DataLength, DateTimeOffset RecordingTime, byte Flags, byte[]? SystemUse, byte[]? RawRecordingTime, int PrimaryRecordOrder, bool SupplementaryOnlyZeroLengthAlias = false);
-    private sealed record JolietOutputRecord(int SortOrder, string SortName, uint ExtentLba, uint DataLength, byte Flags, byte[] Identifier, DateTimeOffset RecordingTime, byte[]? SystemUse, byte[]? RawRecordingTime, bool SupplementaryOnlyZeroLengthAlias = false);
+    private sealed record JolietFileNode(string Name, long ExtentLba, long DataLength, DateTimeOffset RecordingTime, byte Flags, byte[]? SystemUse, byte[]? RawRecordingTime, int PrimaryRecordOrder, bool SupplementaryOnlyZeroLengthAlias = false, byte IdentifierPadding = 0, string? PrimaryName = null);
+    private sealed record JolietOutputRecord(int SortOrder, string SortName, uint ExtentLba, uint DataLength, byte Flags, byte[] Identifier, DateTimeOffset RecordingTime, byte[]? SystemUse, byte[]? RawRecordingTime, bool SupplementaryOnlyZeroLengthAlias = false, byte IdentifierPadding = 0);
     private sealed record PrimaryDirectoryMetadata(
         DateTimeOffset RecordingTime,
         byte Flags,
@@ -152,7 +166,12 @@ public sealed partial class DicLogImportService
         long? PrimaryExtentLba = null,
         long? PrimaryDataLength = null,
         string? PrimaryPath = null,
-        int PrimaryRecordOrder = int.MaxValue);
+        int PrimaryRecordOrder = int.MaxValue,
+        byte? SelfFlags = null,
+        byte? ParentLinkFlags = null,
+        byte? IdentifierPadding = null,
+        string? RawFileIdentifier = null,
+        long? ParentLinkDataLength = null);
 
     private sealed class DicDiscTrackInfo
     {
@@ -254,6 +273,8 @@ public sealed partial class DicLogImportService
         bool SummarySubheaderMismatch = false,
         bool SummaryExpectedZeroMismatch = false)
     {
+        public byte[]? Mode1ReservedBytes { get; init; }
+        public bool HasExplicitNativeXaFields { get; init; }
         public bool XaSubheaderCopiesDiffer =>
             XaSubheaderOverride is { Length: 8 } xa &&
             !xa.AsSpan(0, 4).SequenceEqual(xa.AsSpan(4, 4));

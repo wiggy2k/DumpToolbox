@@ -6,7 +6,9 @@ namespace DumpToolbox.Core;
 internal enum CeQuadratBinaryFooterVariant
 {
     Basic,
-    Extended
+    Extended,
+    ExtendedD454,
+    Extended3C38
 }
 
 internal static class CeQuadratFooterCodec
@@ -36,12 +38,26 @@ internal static class CeQuadratFooterCodec
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x00, 4), 0x00020002);
         BinaryPrimitives.WriteUInt32LittleEndian(
             payload.AsSpan(0x08, 4),
-            variant == CeQuadratBinaryFooterVariant.Extended ? 0x01f0de35u : 0x01f00000u);
+            variant switch
+            {
+                CeQuadratBinaryFooterVariant.Basic => 0x01f00000u,
+                CeQuadratBinaryFooterVariant.Extended => 0x01f0de35u,
+                CeQuadratBinaryFooterVariant.ExtendedD454 => 0x01f0d454u,
+                CeQuadratBinaryFooterVariant.Extended3C38 => 0x01f03c38u,
+                _ => throw new ArgumentOutOfRangeException(nameof(variant))
+            });
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x0c, 4), address);
-        if (variant == CeQuadratBinaryFooterVariant.Extended)
+        if (variant != CeQuadratBinaryFooterVariant.Basic)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x10, 4), 1);
-            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x14, 4), 0x004470f6);
+            // Select the formatter template by whole-image hashes because the version alone is ambiguous.
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x14, 4), variant switch
+            {
+                CeQuadratBinaryFooterVariant.Extended => 0x004470f6u,
+                CeQuadratBinaryFooterVariant.ExtendedD454 => 0x00436e96u,
+                CeQuadratBinaryFooterVariant.Extended3C38 => 0x004371d6u,
+                _ => throw new ArgumentOutOfRangeException(nameof(variant))
+            });
         }
 
         int checksum = 0;
@@ -66,14 +82,10 @@ internal static class CeQuadratFooterCodec
         if (lba < 0 || lba > uint.MaxValue || payload.Length != PayloadSize)
             return false;
 
-        if (payload.SequenceEqual(BuildBinaryPayload(lba, CeQuadratBinaryFooterVariant.Basic)))
+        foreach (var candidate in Enum.GetValues<CeQuadratBinaryFooterVariant>())
         {
-            variant = CeQuadratBinaryFooterVariant.Basic;
-            return true;
-        }
-        if (payload.SequenceEqual(BuildBinaryPayload(lba, CeQuadratBinaryFooterVariant.Extended)))
-        {
-            variant = CeQuadratBinaryFooterVariant.Extended;
+            if (!payload.SequenceEqual(BuildBinaryPayload(lba, candidate))) continue;
+            variant = candidate;
             return true;
         }
         return false;

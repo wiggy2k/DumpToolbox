@@ -4,17 +4,21 @@ using System.Text.RegularExpressions;
 
 namespace DumpToolbox.Core;
 
-/// <summary>
-/// Deterministic Joliet/ISO9660 source-name projection and alias-family helpers.
-/// Split from SkeletonResurrectionService in v0.8.0 without changing rule order or behaviour.
-/// </summary>
+/// <summary>Projects Joliet names to ISO9660 identifiers and groups related aliases.</summary>
 public sealed partial class SkeletonResurrectionService
 {
+    internal static bool DotFileProjectsToPrimary(string source, string target)
+    {
+        source = Regex.Replace(source, @";\d+$", string.Empty);
+        target = Regex.Replace(target, @";\d+$", string.Empty);
+        if (source.Length < 2 || source[0] != '.' || target.Length < 2 || target[0] != '.') return false;
+        string extension = new(source[1..].Take(3).Select(char.ToUpperInvariant)
+            .Select(ch => ch is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' ? ch : '_').ToArray());
+        return target.Equals("." + extension, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string StripIsoVersionForMatching(string value)
         => Regex.Replace(value.Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
-
-    private static int? GetTildeAliasIndex(SkeletonContentEntry entry)
-        => TryGetTildeAliasInfo(entry, out _, out _, out int index, out _) ? index : null;
 
     private static bool TryGetTildeAliasInfo(
         SkeletonContentEntry entry,
@@ -55,16 +59,6 @@ public sealed partial class SkeletonResurrectionService
         return false;
     }
 
-    private static bool TryGetTerminalNumber(string filename, out int number)
-    {
-        number = 0;
-        string leaf = StripIsoVersionForMatching(filename);
-        int dot = leaf.LastIndexOf('.');
-        string stem = dot > 0 ? leaf[..dot] : leaf;
-        Match match = Regex.Match(stem, @"(?<number>[0-9]+)$", RegexOptions.CultureInvariant);
-        return match.Success && int.TryParse(match.Groups["number"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out number);
-    }
-
     private static bool SourceMatchesAliasFamily(string sourceFilename, string familyKey, string extension)
     {
         string leaf = StripIsoVersionForMatching(sourceFilename);
@@ -89,6 +83,7 @@ public sealed partial class SkeletonResurrectionService
         if (source.Length != target.Length)
             return false;
 
+        bool checksumAlias = false;
         for (int i = 0; i < source.Length; i++)
         {
             bool isFile = i == source.Length - 1;
@@ -96,13 +91,32 @@ public sealed partial class SkeletonResurrectionService
             if (JolietComponentProjectsToIsoComponent(source[i], targetComponent, isFile))
                 continue;
             if (WindowsHashed83Leaf(source[i]).Equals(targetComponent, StringComparison.OrdinalIgnoreCase))
+            {
+                checksumAlias = true;
                 continue;
+            }
             return false;
         }
-        return true;
+        return checksumAlias;
     }
 
-    private static bool Prefix3HexOrdinalPathProjectsToTarget(string sourceRoot, string sourceRelativePath, string targetRelativePath)
+    internal static (bool LiteralSpacePrefix, bool AllowShortPrefix) HexOrdinalWriterPolicy(IsoMasteringIdentity identity)
+    {
+        string app = identity.ApplicationId.Trim();
+        // RecordNow DX and MAX share the evidenced build's alias formatter
+        // across vendor branding. Every path still proves its actual sibling
+        // ordinal; the product marker alone never proves a source identity.
+        bool literal = Regex.IsMatch(app, @"^PRIMO(?:SDK|DVD|CD)\s+\d", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
+            RecordNowBuildMatches(identity, "4.5.000");
+        return (literal, RecordNowBuildMatches(identity, "4.60.000"));
+    }
+
+    internal static bool RecordNowBuildMatches(IsoMasteringIdentity identity, string build)
+        => Regex.IsMatch(identity.ApplicationId.Trim(), @"^[A-Z0-9]+ RECORDNOW (?:DX|MAX) - BUILD " + Regex.Escape(build) + "$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    internal static bool Prefix3HexOrdinalPathProjectsToTarget(string sourceRoot, string sourceRelativePath, string targetRelativePath,
+        bool primoLiteralPrefix = false, bool allowShortPrefix = false)
     {
         string normalizedSource = NormalizeDicRelativePath(sourceRelativePath);
         string[] source = normalizedSource.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -111,15 +125,23 @@ public sealed partial class SkeletonResurrectionService
             return false;
 
         string currentSourceParent = string.Empty;
+        bool ordinalAlias = false;
         for (int i = 0; i < source.Length; i++)
         {
             bool isFile = i == source.Length - 1;
             string targetComponent = StripIsoVersionForMatching(target[i]);
-            if (JolietComponentProjectsToIsoComponent(source[i], targetComponent, isFile))
+            // The broad payload projection recognizes this alias shape without
+            // proving its counter. Identity evidence must check the actual sibling
+            // ordinal, including directories, instead of accepting that shortcut.
+            bool counterAlias = Regex.IsMatch(targetComponent, @"^[A-Z0-9_]{0,3}_[0-9A-F]{4}(?:\.[^.]+)?$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) &&
+                !source[i].Equals(targetComponent, StringComparison.OrdinalIgnoreCase);
+            if (!counterAlias && JolietComponentProjectsToIsoComponent(source[i], targetComponent, isFile))
             {
                 currentSourceParent = currentSourceParent.Length == 0 ? source[i] : currentSourceParent + "/" + source[i];
                 continue;
             }
+            if (counterAlias) ordinalAlias = true;
 
             string parentFull = currentSourceParent.Length == 0
                 ? sourceRoot
@@ -143,28 +165,42 @@ public sealed partial class SkeletonResurrectionService
                 return false;
             }
 
-            int ordinal = Array.FindIndex(siblings, name => name.Equals(source[i], StringComparison.OrdinalIgnoreCase)) + 1;
-            if (ordinal <= 0 || !Prefix3HexOrdinalLeaf(source[i], ordinal).Equals(targetComponent, StringComparison.OrdinalIgnoreCase))
+            int index = Array.FindIndex(siblings, name => name.Equals(source[i], StringComparison.OrdinalIgnoreCase));
+            int ordinal = index + 1;
+            // The prefix width is visible in the native identifier; it is not
+            // guessed from a target image. Only the proven RecordNow build
+            // enables a two-character prefix. Other writers retain width three.
+            int width = allowShortPrefix && Regex.IsMatch(targetComponent, @"^[A-Z0-9_]{2}_[0-9A-F]{4}(?:\.[^.]+)?$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ? 2 : 3;
+            if (index < 0 || !Prefix3HexOrdinalLeaf(source[i], ordinal, primoLiteralPrefix, width).Equals(targetComponent, StringComparison.OrdinalIgnoreCase))
                 return false;
 
             currentSourceParent = currentSourceParent.Length == 0 ? source[i] : currentSourceParent + "/" + source[i];
         }
-        return true;
+        return ordinalAlias;
     }
 
-    private static string Prefix3HexOrdinalLeaf(string sourceFilename, int ordinal)
+    private static string Prefix3HexOrdinalLeaf(string sourceFilename, int ordinal, bool primoLiteralPrefix = false, int prefixLength = 3)
     {
         string leaf = StripIsoVersionForMatching(sourceFilename);
         int dot = leaf.LastIndexOf('.');
-        string stem = dot > 0 ? leaf[..dot] : leaf;
-        string extension = dot > 0 ? leaf[(dot + 1)..] : string.Empty;
+        string stem = dot >= 0 ? leaf[..dot] : leaf;
+        string extension = dot >= 0 ? leaf[(dot + 1)..] : string.Empty;
         string folded = new(stem.Normalize(NormalizationForm.FormD)
             .Where(ch => CharUnicodeInfo.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark)
             .Select(char.ToUpperInvariant)
-            .Where(ch => (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
-            .Take(3)
+            .Where(ch => (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
+            .Take(prefixLength)
             .ToArray());
-        if (folded.Length == 0)
+        if (primoLiteralPrefix && stem.Take(prefixLength).Contains(' '))
+        {
+            // Primo's source-tree position includes both files and directories.
+            // Its literal three-character prefix preserves underscores and uses
+            // '0' for an ASCII space, rather than removing the space first.
+            string literal = new(stem.Take(prefixLength).Select(c => c == ' ' ? '0' : char.ToUpperInvariant(c)).ToArray());
+            if (literal.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')) folded = literal;
+        }
+        if (folded.Length == 0 && stem.Length > 0)
             return string.Empty;
         string targetStem = $"{folded}_{ordinal:X4}";
         string targetExt = new(extension.ToUpperInvariant().Take(3).ToArray());
@@ -326,7 +362,7 @@ public sealed partial class SkeletonResurrectionService
 
     private static string NormalizeDicRelativePath(string path)
     {
-        string value = path.Normalize(NormalizationForm.FormC).Replace('\\', '/').Trim().TrimStart('/');
+        string value = DiscExtractionHostNames.DecodePath(path.Normalize(NormalizationForm.FormC).Replace('\\', '/').Trim().TrimStart('/'));
         while (value.Contains("//", StringComparison.Ordinal))
             value = value.Replace("//", "/", StringComparison.Ordinal);
         return value;
@@ -368,8 +404,24 @@ public sealed partial class SkeletonResurrectionService
             terminalIsFile: true,
             allowOpaqueTildeAlias: allowOpaqueTildeAlias);
 
-    internal static bool DonorJolietPathMatchesIsoCollisionAlias(string jolietRelativePath, string isoRelativePath)
-        => JolietPathMatchesIsoCollisionAlias(jolietRelativePath, isoRelativePath);
+    internal static bool DonorJolietPathMatchesIsoCollisionAlias(string jolietRelativePath, string isoRelativePath, bool allowFirstMember = false)
+        => JolietPathMatchesIsoCollisionAlias(jolietRelativePath, isoRelativePath, allowFirstMember);
+
+    // Compatibility for whole-image hash trials only. Hexadecimal counters are
+    // allocator output: neither their value nor their order proves an identity.
+    internal static bool HashTrialHexTildeLeafCompatible(string source, string primary)
+    {
+        source = StripIsoVersionForMatching(source);
+        primary = StripIsoVersionForMatching(primary);
+        if (source.IndexOfAny(['/', '\\']) >= 0 || primary.IndexOfAny(['/', '\\']) >= 0) return false;
+        SplitAliasComponent(primary, true, out string stem, out string extension);
+        if (stem.Length > 8) return false;
+        Match alias = Regex.Match(stem, @"^(?<prefix>[\p{L}\p{Nd}_$%\-@!#&(){}^`']{1,6})~[0-9A-F]+$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!alias.Success) return false;
+        string numeric = alias.Groups["prefix"].Value + "~1" + (extension.Length == 0 ? "" : "." + extension);
+        return JolietNameProjection.MatchesNumericShortAlias(source, numeric, true);
+    }
 
     internal static bool EvidenceJolietPathProjectsToIsoPath(
         string jolietRelativePath,
@@ -423,7 +475,7 @@ public sealed partial class SkeletonResurrectionService
         return true;
     }
 
-    private static bool JolietPathMatchesIsoCollisionAlias(string jolietRelativePath, string isoRelativePath)
+    private static bool JolietPathMatchesIsoCollisionAlias(string jolietRelativePath, string isoRelativePath, bool allowFirstMember = false)
     {
         string[] joliet = NormalizeDicRelativePath(jolietRelativePath)
             .Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -441,7 +493,7 @@ public sealed partial class SkeletonResurrectionService
 
         string source = Regex.Replace(joliet[^1].Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
         string target = Regex.Replace(iso[^1].Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
-        string projected = ProjectJolietComponentToIsoLevel1(source, true);
+        string projected = JolietNameProjection.ToIsoLevel1(source, true);
 
         static (string Stem, string Extension) SplitFileComponent(string value)
         {
@@ -472,7 +524,7 @@ public sealed partial class SkeletonResurrectionService
             for (int suffixStart = targetStem.Length - 1; suffixStart >= firstTrailingDigit; suffixStart--)
             {
                 string suffix = targetStem[suffixStart..];
-                if (!int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out int ordinal) || ordinal < 2)
+                if (!int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out int ordinal) || ordinal < (allowFirstMember ? 1 : 2))
                     continue;
                 if (targetStem[..suffixStart].Equals(projectedStem[..suffixStart], StringComparison.OrdinalIgnoreCase))
                     return true;
@@ -504,7 +556,7 @@ public sealed partial class SkeletonResurrectionService
         return displacedProjection.Length == discriminator.Length &&
                displacedProjection.All(ch => ch == '_') &&
                discriminator.All(char.IsDigit) &&
-               discriminator[0] >= '2';
+               discriminator[0] >= (allowFirstMember ? '1' : '2');
     }
 
     private static bool JolietComponentProjectsToIsoComponent(string jolietComponent, string isoComponent, bool isFile)
@@ -517,6 +569,8 @@ public sealed partial class SkeletonResurrectionService
         JolietNamingProfile? profile,
         bool allowOpaqueTildeAlias = true)
     {
+        if (isFile && JolietNamingRuleService.ProfileAllows(profile, "Level1") && DotFileProjectsToPrimary(jolietComponent, isoComponent))
+            return true;
         string source = Regex.Replace(jolietComponent.Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
         string target = Regex.Replace(isoComponent.Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
         if (isFile && target.Length > 1 && target[^1] == '.')
@@ -525,44 +579,59 @@ public sealed partial class SkeletonResurrectionService
         if (source.Equals(target, StringComparison.OrdinalIgnoreCase))
             return true;
 
-        if (JolietNamingRuleService.ProfileAllows(profile, "Level1") && ProjectJolietComponentToIsoLevel1(source, isFile)
+        if (JolietNamingRuleService.ProfileAllows(profile, "Level1") && JolietNameProjection.ToIsoLevel1(source, isFile)
             .Equals(target, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // ISO9660 interchange level 2 permits identifiers up to 31 characters.
-        // Nero commonly keeps a 3-character extension and therefore truncates a
-        // file stem to 27 characters. Example from Project Eden:
-        // ArcadeInstallPROJECTEDEN108c.exe -> ARCADEINSTALLPROJECTEDEN108.EXE.
-        if (JolietNamingRuleService.ProfileAllows(profile, "Level2") && ProjectJolietComponentToIsoLevel2(source, isFile)
+        // Some level-1 masterings omit dots inside the stem before replacing
+        // other punctuation and truncating to eight characters (2+2_2.1a_pl_setup
+        // becomes 2_2_21A_). Preserve the final extension separator.
+        if (isFile && JolietNamingRuleService.ProfileAllows(profile, "Level1"))
+        {
+            int extensionDot = source.LastIndexOf('.');
+            if (extensionDot > 0 && source[..extensionDot].Contains('.'))
+            {
+                string withoutStemDots = source[..extensionDot].Replace(".", string.Empty, StringComparison.Ordinal)
+                    + source[extensionDot..];
+                if (JolietNameProjection.ToIsoLevel1(withoutStemDots, true)
+                    .Equals(target, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        // ISO9660 level 2 permits 31 characters. A dot and three-character extension leave 27 characters for
+        // the Nero filename stem.
+        if (JolietNamingRuleService.ProfileAllows(profile, "Level2") && JolietNameProjection.ToIsoLevel2(source, isFile, reserveExtension: false)
             .Equals(target, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // Some mastering applications derive the primary ISO9660 identifier from
-        // the Joliet/user-visible name by eliding punctuation instead of replacing
-        // it with an underscore.  Do not impose an 8.3 limit here: DIC can log
-        // primary ISO9660 names produced under less restrictive interchange levels.
-        // Example: Joliet directory "DirectX8.0a" -> primary "DIRECTX80A".
-        // The caller still requires exact byte length and bidirectional uniqueness,
-        // so this alternate spelling cannot by itself select an ambiguous record.
-        if (JolietNamingRuleService.ProfileAllows(profile, "PunctuationElision") && ProjectJolietComponentByElidingPunctuation(source, isFile)
+        // Some mastering applications derive the primary ISO9660 identifier from the Joliet/user-visible name
+        // by eliding punctuation instead of replacing it with an underscore. Do not impose an 8.3 limit here:
+        // DIC can log primary ISO9660 names produced under less restrictive interchange levels. The caller
+        // still requires exact byte length and bidirectional uniqueness, so this alternate spelling cannot by
+        // itself select an ambiguous record.
+        if (JolietNamingRuleService.ProfileAllows(profile, "PunctuationElision") && JolietNameProjection.ElidePunctuation(source, isFile)
             .Equals(target, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // Some authoring tools disagree about whether an underscore separator is
-        // retained between otherwise identical ISO/Joliet name components.  CHY
-        // contains the reverse of the usual punctuation-elision case, for example
-        // Joliet "TRDUBL.a6e" versus primary "TR_DUBL.A6E".  Compare a strictly
-        // alphanumeric projection of both sides so this works symmetrically.  The
-        // caller still requires complete-path compatibility, exact size and
-        // reverse uniqueness before accepting a source file.
-        if (JolietNamingRuleService.ProfileAllows(profile, "SeparatorInsensitive") && ProjectJolietComponentByRemovingSeparators(source, isFile)
-            .Equals(ProjectJolietComponentByRemovingSeparators(target, isFile), StringComparison.OrdinalIgnoreCase))
+        // Some level-1 masters remove separators before applying the 8.3
+        // limit. Exact size and reverse uniqueness still belong to the caller.
+        if (JolietNamingRuleService.ProfileAllows(profile, "PunctuationElision") &&
+            JolietNamingRuleService.ProfileAllows(profile, "Level1") &&
+            JolietNameProjection.ToIsoLevel1(JolietNameProjection.ElidePunctuation(source, isFile), isFile)
+                .Equals(target, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // Compare alphanumeric projections symmetrically because either namespace can retain underscores.
+        // Require complete path compatibility, exact size and reverse uniqueness.
+        if (JolietNamingRuleService.ProfileAllows(profile, "SeparatorInsensitive") && JolietNameProjection.RemoveSeparators(source, isFile)
+            .Equals(JolietNameProjection.RemoveSeparators(target, isFile), StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -594,7 +663,7 @@ public sealed partial class SkeletonResurrectionService
         // so do not predict ~1/~2. Merely recognise the alias shape and prefix; the
         // caller's complete-path, exact-size and reverse-uniqueness checks decide
         // whether the association is safe.
-        return JolietNamingRuleService.ProfileAllows(profile, "NumericAlias") && JolietComponentMatchesNumericShortAlias(source, target, isFile);
+        return JolietNamingRuleService.ProfileAllows(profile, "NumericAlias") && JolietNameProjection.MatchesNumericShortAlias(source, target, isFile);
     }
 
     private static bool JolietComponentMatchesOpaqueTildeAlias(string source, string target, bool isFile)
@@ -618,7 +687,7 @@ public sealed partial class SkeletonResurrectionService
         SplitAliasComponent(target, isFile, out string targetStem, out string targetExtension);
         Match match = Regex.Match(
             targetStem,
-            @"^(?<prefix>[A-Z0-9]{1,3})_[0-9A-F]{4}$",
+            @"^(?<prefix>[A-Z0-9_]{1,3})_[0-9A-F]{4}$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (!match.Success)
             return false;
@@ -626,9 +695,18 @@ public sealed partial class SkeletonResurrectionService
         string foldedSource = new(sourceStem.Normalize(NormalizationForm.FormD)
             .Where(ch => CharUnicodeInfo.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark)
             .Select(char.ToUpperInvariant)
-            .Where(char.IsLetterOrDigit)
+            .Where(ch => char.IsLetterOrDigit(ch) || ch == '_')
             .ToArray());
-        if (!foldedSource.StartsWith(match.Groups["prefix"].Value, StringComparison.OrdinalIgnoreCase))
+        string prefix = match.Groups["prefix"].Value;
+        // Some Primo writers keep the original three-character prefix and
+        // encode an ASCII space as '0'. Derive it from the source characters;
+        // do not remove spaces before taking the prefix.
+        // The explicit formatter opt-in, extension, path, size and reverse
+        // uniqueness requirements still apply at the matching call sites.
+        string spacedPrefix = new(sourceStem.Take(3).Select(ch => ch == ' ' ? '0' : char.ToUpperInvariant(ch)).ToArray());
+        bool spaceEncoded = sourceStem.Take(3).Contains(' ') &&
+                            spacedPrefix.Equals(prefix, StringComparison.OrdinalIgnoreCase);
+        if (!foldedSource.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !spaceEncoded)
             return false;
 
         return !isFile || AliasExtensionsCompatible(sourceExtension, targetExtension);
@@ -727,14 +805,8 @@ public sealed partial class SkeletonResurrectionService
             if (numeric.Success)
                 return NumericAliasPrefixesCompatible(numeric.Groups["prefix"].Value, familyPrefix);
 
-            // The first member of a DOS collision family can retain a complete
-            // eight-character primary name while later members use ~N aliases.
-            // It may participate in an unresolved ambiguity set (for example
-            // Z5BUBBLE + Z5BUB~15), but an already-matched plain filename must NOT
-            // be used as an ordinal anchor merely because it shares the prefix.
-            // Files such as CURSOR00/CURSORX are ordinary siblings, not collision
-            // aliases, and including them as anchors can falsely break an otherwise
-            // proven numeric-alias ordering.
+            // An unsuffixed first member can belong to an unresolved collision family. A matching prefix alone
+            // cannot make an ordinary filename an ordinal anchor.
             if (!allowPlainFirstMember)
                 continue;
 
@@ -753,230 +825,10 @@ public sealed partial class SkeletonResurrectionService
         string syntheticTarget = familyPrefix + "~1";
         if (familyExtension.Length > 0)
             syntheticTarget += "." + familyExtension;
-        return JolietComponentMatchesNumericShortAlias(sourceFile, syntheticTarget, true);
-    }
-private static bool JolietComponentMatchesNumericShortAlias(string source, string target, bool isFile)
-    {
-        static string KeepShortNameCharacters(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string sourceStem = source;
-        string sourceExtension = string.Empty;
-        string targetStem = target;
-        string targetExtension = string.Empty;
-        if (isFile)
-        {
-            int sourceDot = source.LastIndexOf('.');
-            if (sourceDot > 0 && sourceDot < source.Length - 1)
-            {
-                sourceStem = source[..sourceDot];
-                sourceExtension = source[(sourceDot + 1)..];
-            }
-            int targetDot = target.LastIndexOf('.');
-            if (targetDot > 0 && targetDot < target.Length - 1)
-            {
-                targetStem = target[..targetDot];
-                targetExtension = target[(targetDot + 1)..];
-            }
-        }
-
-        // In addition to the familiar DOS-style ~N alias, some mastering tools
-        // (including the one used for Cumhuriyet Bonus Disc) write the collision
-        // suffix as _N, e.g. "3D_Modeller" -> "3D_MOD_1" and
-        // "Kurtulus Savasi Destani.avi" -> "KURTUL_1.AVI".  Treat the
-        // underscore form as the same kind of collision-dependent short alias.
-        // ISO9660/DOS-style short names may retain punctuation such as '&' in the
-        // six-character prefix (for example Sam& Shara -> SAM&SH~1). Keep the
-        // accepted set aligned with the ISO 8.3 character rules, excluding '~'
-        // because it is the numeric-alias delimiter here.
-        Match match = Regex.Match(
-            targetStem,
-            @"^(?<prefix>[A-Z0-9_$%\-@!#&(){}^`']{1,6})(?:~|_)(?<n>[1-9][0-9]*)$",
-            RegexOptions.IgnoreCase);
-        if (!match.Success)
-            return false;
-
-        string normalizedSourceStem = KeepShortNameCharacters(sourceStem);
-        string prefix = match.Groups["prefix"].Value.ToUpperInvariant();
-
-        // Authoring tools disagree about whether punctuation from the long name is
-        // retained as '_' in the short alias (for example Ata'nin -> ATA_NI_1).
-        // Compare the alias prefix after removing underscores on both sides; exact
-        // size, the complete path and reverse-uniqueness are still enforced by the
-        // caller before any source is accepted.
-        string comparableSourceStem = normalizedSourceStem.Replace("_", string.Empty, StringComparison.Ordinal);
-        string comparablePrefix = KeepShortNameCharacters(prefix).Replace("_", string.Empty, StringComparison.Ordinal);
-        if (comparablePrefix.Length == 0 ||
-            comparableSourceStem.Length < comparablePrefix.Length ||
-            !comparableSourceStem.StartsWith(comparablePrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (!isFile)
-            return true;
-
-        string normalizedSourceExtension = KeepShortNameCharacters(sourceExtension);
-        string normalizedTargetExtension = KeepShortNameCharacters(targetExtension);
-        if (normalizedTargetExtension.Length == 0)
-            return normalizedSourceExtension.Length == 0;
-
-        string expectedExtension = normalizedSourceExtension.Length <= 3
-            ? normalizedSourceExtension
-            : normalizedSourceExtension[..3];
-        return expectedExtension.Equals(normalizedTargetExtension, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ProjectJolietComponentByElidingPunctuation(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string KeepDCharacters(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string projectedStem = KeepDCharacters(stem);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-
-        string projectedExtension = KeepDCharacters(extension);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
-    }
-
-    private static string ProjectJolietComponentByRemovingSeparators(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string KeepAlphaNumeric(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string projectedStem = KeepAlphaNumeric(stem);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-
-        string projectedExtension = KeepAlphaNumeric(extension);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
-    }
-
-    private static string ProjectJolietComponentToIsoLevel2(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string NormalizePart(string part, int maximumLength)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
-                builder.Append(allowed ? ch : '_');
-            }
-
-            string result = builder.ToString();
-            return result.Length <= maximumLength ? result : result[..maximumLength];
-        }
-
-        if (!isFile)
-            return NormalizePart(stem, 31);
-
-        string projectedExtension = NormalizePart(extension, 3);
-        int stemLimit = projectedExtension.Length == 0 ? 31 : 27;
-        string projectedStem = NormalizePart(stem, stemLimit);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
-    }
-
-    private static string ProjectJolietComponentToIsoLevel1(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string NormalizePart(string part, int maximumLength)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
-                builder.Append(allowed ? ch : '_');
-            }
-
-            string result = builder.ToString();
-            return result.Length <= maximumLength ? result : result[..maximumLength];
-        }
-
-        string projectedStem = NormalizePart(stem, 8);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-
-        string projectedExtension = NormalizePart(extension, 3);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
+        return JolietNameProjection.MatchesNumericShortAlias(sourceFile, syntheticTarget, true);
     }
 
     private static string DicPathSizeKey(string relativePath, long size) => $"{size}:{NormalizeDicRelativePath(relativePath)}";
 
 }
+

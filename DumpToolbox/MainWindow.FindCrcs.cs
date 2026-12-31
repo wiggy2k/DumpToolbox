@@ -346,6 +346,7 @@ public partial class MainWindow : Window
             {
                 if (audioEdgeRepairRequested)
                 {
+                    AppendFindCrcsLog("Testing byte-level zero-filled prefixes/suffixes on anchored first/last AUDIO windows; track size and every supplied hash must match, with MD5 or SHA-1 required.");
                     if (inferredNoCueSingleton)
                     {
                         AppendFindCrcsLog(

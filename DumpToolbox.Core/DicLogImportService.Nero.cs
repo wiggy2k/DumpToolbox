@@ -7,6 +7,46 @@ namespace DumpToolbox.Core;
 
 public sealed partial class DicLogImportService
 {
+    internal static IReadOnlyList<SkeletonContentEntry> AddRequiredNeroProjectEntries(
+        IReadOnlyList<SkeletonContentEntry> entries,
+        IReadOnlyList<NeroNriPayloadRequirement> projects,
+        IReadOnlySet<long> exactPayloadLbas,
+        long sectorCount)
+    {
+        var result = entries.ToList();
+        foreach (NeroNriPayloadRequirement project in projects)
+        {
+            long sectors = (project.DataLength + 2047L) / 2048;
+            bool inBounds = project.DataLength > 0 && project.ExtentLba + sectors <= sectorCount;
+            bool preserved = inBounds && Enumerable.Range(0, checked((int)sectors))
+                .All(offset => exactPayloadLbas.Contains(project.ExtentLba + (long)offset));
+            int existing = result.FindIndex(entry => entry.ExtentLba == project.ExtentLba &&
+                entry.DataLength == project.DataLength &&
+                Path.GetFileName(entry.Path).Equals(project.FileName, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0)
+            {
+                result[existing] = result[existing] with
+                {
+                    SpecialKind = SkeletonSpecialKind.NeroProject,
+                    RequiresSource = !preserved,
+                    CanRestore = inBounds
+                };
+                continue;
+            }
+            string path = "/" + project.FileName;
+            if (result.Any(entry => entry.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                path = $"/Nero_{project.ExtentLba}/{project.FileName}";
+            result.Add(new SkeletonContentEntry(
+                path, project.ExtentLba, project.DataLength, null, null,
+                SkeletonSpecialKind.NeroProject, CanRestore: inBounds,
+                RequiresSource: !preserved, PhysicalSectorCount: sectors,
+                PathAliases: new[] { "/" + project.FileName },
+                IsoOriginalPath: "/" + project.FileName,
+                IsoRecordExtentLba: project.ExtentLba, IsoFileFlags: 1));
+        }
+        return result;
+    }
+
     internal static NeroSystemAreaRecoveryInfo? DetectNeroProjectFromMainInfoSectors(
         IReadOnlyDictionary<long, byte[]> sectors)
     {
@@ -27,6 +67,22 @@ public sealed partial class DicLogImportService
         string path,
         IReadOnlyDictionary<long, byte[]> completeSectors,
         CancellationToken cancellationToken = default)
+        => CreateNeroRecoveryInfo(CollectNeroProjectsFromMainInfoLog(path, completeSectors, cancellationToken));
+
+    internal static IReadOnlyList<NeroNriPayloadRequirement> DetectNeroProjectsFromMainInfoLog(
+        string path,
+        IReadOnlyDictionary<long, byte[]> completeSectors,
+        CancellationToken cancellationToken = default)
+        => CollectNeroProjectsFromMainInfoLog(path, completeSectors, cancellationToken)
+            .OrderBy(candidate => candidate.Key.Lba)
+            .Select(candidate => new NeroNriPayloadRequirement(
+                candidate.Key.Name, candidate.Key.Lba, candidate.Key.Length, candidate.Value))
+            .ToArray();
+
+    private static Dictionary<(string Name, uint Lba, uint Length), string> CollectNeroProjectsFromMainInfoLog(
+        string path,
+        IReadOnlyDictionary<long, byte[]> completeSectors,
+        CancellationToken cancellationToken)
     {
         var candidates = new Dictionary<(string Name, uint Lba, uint Length), string>();
         Dictionary<long, MetadataBuffer>? currentDump = null;
@@ -107,7 +163,7 @@ public sealed partial class DicLogImportService
         }
 
         FlushDump();
-        return CreateNeroRecoveryInfo(candidates);
+        return candidates;
     }
 
     private static void AddNeroCandidates(

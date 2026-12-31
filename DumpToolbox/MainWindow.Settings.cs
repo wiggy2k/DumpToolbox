@@ -108,9 +108,8 @@ public partial class MainWindow
         SettingsMenuVerticalRadio.IsChecked = verticalMenu;
         ApplyMainMenuLayout(verticalMenu);
 
-        // v0.8.39: the old SkeleTool run-history preference is intentionally not
-        // migrated. The replacement collection catalogue is independent from
-        // reconstruction and is enabled by default.
+        // The old SkeleTool run-history preference is intentionally not migrated. The replacement collection
+        // catalogue is independent from reconstruction and is enabled by default.
         SettingsSha1DatabaseCheckBox.IsChecked =
             _userSettings.GetBool("Settings", "Sha1CatalogueEnabled", true);
         SettingsSha1ThreadsBox.Value = Math.Clamp(_userSettings.GetInt("Settings", "Sha1CatalogueThreads", Math.Min(4, Environment.ProcessorCount)), 1, 64);
@@ -137,9 +136,11 @@ public partial class MainWindow
         LoadRememberedPath(IsoInputBox, "ISO2BIN", "InputPath");
         LoadRememberedPath(IsoCueBox, "ISO2BIN", "CuePath");
         LoadRememberedPath(IsoXaMetadataBox, "ISO2BIN", "XaMetadataPath");
+        LoadRememberedPath(IsoDicLogsBox, "ISO2BIN", "DicLogsPath");
         LoadRememberedPath(IsoOutputBox, "ISO2BIN", "OutputPath");
         SetSelectedIndex(IsoModeBox, _userSettings.GetInt("ISO2BIN", "Mode", 0));
         IsoSendToFindCrcsCheckBox.IsChecked = _userSettings.GetBool("ISO2BIN", "SendToFindCRCs", false);
+        IsoIgnoreAudioCheckBox.IsChecked = _userSettings.GetBool("ISO2BIN", "IgnoreAudio", false);
 
         // MDF2BIN.
         LoadRememberedPath(Mdf2BinMdsBox, "MDF2BIN", "MdsPath");
@@ -236,7 +237,7 @@ public partial class MainWindow
         try
         {
             _userSettings.Set("General", "SettingsFormat", 1);
-            _userSettings.Set("General", "ApplicationVersion", GetApplicationVersion());
+            _userSettings.Set("General", "ApplicationVersion", App.VersionText);
 
             _userSettings.Set("Settings", "Theme", GetSelectedThemeName());
             _userSettings.Set("Settings", "CustomBackground", ThemeColorToString(SettingsCustomBackgroundPicker.Color));
@@ -283,9 +284,11 @@ public partial class MainWindow
             SaveRememberedPath("ISO2BIN", "InputPath", IsoInputBox.Text);
             SaveRememberedPath("ISO2BIN", "CuePath", IsoCueBox.Text);
             SaveRememberedPath("ISO2BIN", "XaMetadataPath", IsoXaMetadataBox.Text);
+            SaveRememberedPath("ISO2BIN", "DicLogsPath", IsoDicLogsBox.Text);
             SaveRememberedPath("ISO2BIN", "OutputPath", IsoOutputBox.Text);
             _userSettings.Set("ISO2BIN", "Mode", IsoModeBox.SelectedIndex);
             _userSettings.Set("ISO2BIN", "SendToFindCRCs", Checked(IsoSendToFindCrcsCheckBox));
+            _userSettings.Set("ISO2BIN", "IgnoreAudio", Checked(IsoIgnoreAudioCheckBox));
 
             SaveRememberedPath("MDF2BIN", "MdsPath", Mdf2BinMdsBox.Text);
             SaveRememberedPath("MDF2BIN", "MdfPath", Mdf2BinMdfBox.Text);
@@ -652,6 +655,7 @@ public partial class MainWindow
                 DicLogPathBox.Text = string.Empty;
                 DicSourceFolderBox.Text = string.Empty;
                 DicDonorImageBox.Text = string.Empty;
+                DicCompanionStampBox.Text = string.Empty;
                 DicOutputBox.Text = string.Empty;
                 DicAllowMissingCheckBox.IsChecked = false;
                 DicForceRehashCheckBox.IsChecked = false;
@@ -913,15 +917,7 @@ public partial class MainWindow
     }
 
     private async void SettingsAboutButton_Click(object? sender, RoutedEventArgs e)
-        => await ShowMessageAsync("About DumpToolbox", $"DumpToolbox\nVersion {GetApplicationVersion()}");
-
-    private static string GetApplicationVersion()
-    {
-        Version? version = typeof(MainWindow).Assembly.GetName().Version;
-        return version is { Build: >= 0 }
-            ? $"{version.Major}.{version.Minor}.{version.Build}"
-            : version?.ToString() ?? "unknown";
-    }
+        => await ShowMessageAsync("About DumpToolbox", $"DumpToolbox\nVersion {App.VersionText}");
 
     private static string Text(string? value) => value?.Trim() ?? string.Empty;
     private static bool Checked(CheckBox checkBox) => checkBox.IsChecked == true;

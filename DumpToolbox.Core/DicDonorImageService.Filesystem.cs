@@ -17,7 +17,7 @@ public sealed partial class DicDonorImageService
         for (long lba = SystemAreaSectors; lba < SystemAreaSectors + 64; lba++)
         {
             byte[] sector;
-            try { sector = await image.ReadForm1SectorAsync(lba, cancellationToken).ConfigureAwait(false); }
+            try { sector = await image.ReadForm1SectorAsync(lba, cancellationToken, trackRelative: true).ConfigureAwait(false); }
             catch { break; }
 
             if (!sector.AsSpan(1, 5).SequenceEqual(Cd001))
@@ -102,7 +102,7 @@ public sealed partial class DicDonorImageService
         NeroNriDetector.SystemAreaRecord? neroSystemAreaRecord = null;
         try
         {
-            byte[] sector15 = await image.ReadForm1SectorAsync(SystemAreaSectors - 1, cancellationToken).ConfigureAwait(false);
+            byte[] sector15 = await image.ReadForm1SectorAsync(SystemAreaSectors - 1, cancellationToken, trackRelative: true).ConfigureAwait(false);
             NeroNriDetector.TryParseSystemAreaRecord(sector15, out neroSystemAreaRecord);
         }
         catch (Exception ex) when (ex is EndOfStreamException or InvalidOperationException)
@@ -117,7 +117,7 @@ public sealed partial class DicDonorImageService
                 file.ExtentLba == neroSystemAreaRecord.ExtentLba &&
                 file.DataLength == neroSystemAreaRecord.DataLength &&
                 Path.GetFileName(file.Path).Equals(neroSystemAreaRecord.FileName, StringComparison.OrdinalIgnoreCase)) &&
-            neroSystemAreaRecord.ExtentLba < image.SectorCount)
+            image.CanReadLba(neroSystemAreaRecord.ExtentLba))
         {
             try
             {
@@ -333,7 +333,7 @@ public sealed partial class DicDonorImageService
                         joliet ? "Joliet" : "ISO9660"));
                 }
 
-                if (embeddedNri.ExtentLba < image.SectorCount)
+                if (image.CanReadLba(embeddedNri.ExtentLba))
                 {
                     try
                     {
@@ -526,10 +526,10 @@ public sealed partial class DicDonorImageService
         => sector.Length >= 91 && sector[88] == 0x25 && sector[89] == 0x2F &&
            (sector[90] == 0x40 || sector[90] == 0x43 || sector[90] == 0x45);
 
-    private static string DecodeIdentifier(ReadOnlySpan<byte> bytes, bool joliet)
+    internal static string DecodeIdentifier(ReadOnlySpan<byte> bytes, bool joliet)
         => joliet
             ? Encoding.BigEndianUnicode.GetString(bytes).TrimEnd('\0')
-            : Encoding.ASCII.GetString(bytes).TrimEnd('\0');
+            : Encoding.Latin1.GetString(bytes).TrimEnd('\0');
 
     private static string StripIsoVersion(string value)
     {

@@ -57,6 +57,9 @@ public sealed record Mdf2BinResult(
 /// </summary>
 public sealed class Mdf2BinService
 {
+    /// <summary>Reports the validated layout before the descriptor stream closes.</summary>
+    public Action<Mdf2BinInspection>? InspectionCompleted { get; init; }
+
     private static readonly byte[] MdsSignature = Encoding.ASCII.GetBytes("MEDIA DESCRIPTOR");
 
     private const int HeaderSize = 88;
@@ -334,7 +337,7 @@ public sealed class Mdf2BinService
         bool allSub = inspectedTracks.All(t => t.HasInterleavedSubchannel);
         long outputBytes = checked(outputCursor * CdMainChannelSize);
 
-        return new Mdf2BinInspection(
+        var inspection = new Mdf2BinInspection(
             MdsPath: mdsPath,
             MdfPath: mdfPath,
             VersionMajor: versionMajor,
@@ -347,6 +350,10 @@ public sealed class Mdf2BinService
             HasInterleavedSubchannel: hasSub,
             AllTracksHaveInterleavedSubchannel: allSub,
             Warnings: warnings);
+        InspectionCompleted?.Invoke(inspection);
+        if (InspectionCompleted is not null && new FileInfo(mdfPath).Length != mdfLength)
+            throw new IOException("The MDF size changed during inspection.");
+        return inspection;
     }
 
     public async Task<Mdf2BinResult> ConvertAsync(

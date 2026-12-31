@@ -46,10 +46,17 @@ public sealed record Cdi2BinProgress(long InputBytesProcessed, long InputBytesTo
     public double Fraction => InputBytesTotal <= 0 ? 0 : Math.Clamp((double)InputBytesProcessed / InputBytesTotal, 0, 1);
 }
 
-public sealed record Cdi2BinResult(string OutputBinPath, string OutputCuePath, string? OutputSubPath, long SectorCount, long OutputBytes);
+public sealed record Cdi2BinResult(string OutputBinPath, string OutputCuePath, string? OutputSubPath, long SectorCount, long OutputBytes)
+{
+    public long OmittedFirstPregapSectors { get; init; }
+    public long FilledUnreadableSectors { get; init; }
+}
 
 public sealed class Cdi2BinService
 {
+    /// <summary>Reports the validated layout before the descriptor stream closes.</summary>
+    public Action<Cdi2BinInspection>? InspectionCompleted { get; init; }
+
     private const uint CdiV2 = 0x80000004;
     private const uint CdiV3 = 0x80000005;
     private const uint CdiV35 = 0x80000006;
@@ -99,8 +106,7 @@ public sealed class Cdi2BinService
         for (int session = 1; session <= sessions; session++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            // CDI 3.5 inserts a 13-byte inter-session block; older layouts use a
-            // single separator byte.  Klax (USA) (Unl) is a confirmed 3.5 example.
+            // CDI 3.5 inserts a 13-byte inter-session block. Older layouts use a single separator byte.
             if (session > 1) reader.Skip(version == CdiV35 ? 13 : 1);
             int trackCount = reader.ReadUInt16();
             if (trackCount <= 0 || trackCount > 99) throw new InvalidOperationException($"Session {session} has invalid track count {trackCount}.");
@@ -142,10 +148,21 @@ public sealed class Cdi2BinService
         if (isDvd) warnings.Add("DVD media inferred from a single native 2048-byte Mode 1 data track exceeding normal CD capacity. Output will be a 2048-byte ISO.");
         long finalSectors = isDvd ? tracks[0].DataSectors : outputCursor;
         long finalBytes = checked(finalSectors * (isDvd ? 2048L : 2352L));
-        return new Cdi2BinInspection(versionText, version, descriptorOffset, sessions, tracks, finalSectors, finalBytes, tracks.Any(t => t.HasFullSubchannel), tracks.Any(t => t.HasPqSubchannel), isDvd, warnings);
+        var inspection = new Cdi2BinInspection(versionText, version, descriptorOffset, sessions, tracks, finalSectors, finalBytes, tracks.Any(t => t.HasFullSubchannel), tracks.Any(t => t.HasPqSubchannel), isDvd, warnings);
+        InspectionCompleted?.Invoke(inspection);
+        return inspection;
     }
 
-    public async Task<Cdi2BinResult> ConvertAsync(string inputPath, string outputBinPath, string outputCuePath, bool saveSubchannel, IProgress<Cdi2BinProgress>? progress = null, IProgress<string>? activity = null, CancellationToken cancellationToken = default)
+    public Task<Cdi2BinResult> ConvertAsync(string inputPath, string outputBinPath, string outputCuePath, bool saveSubchannel, IProgress<Cdi2BinProgress>? progress = null, IProgress<string>? activity = null, CancellationToken cancellationToken = default)
+        => ConvertCoreAsync(inputPath, outputBinPath, outputCuePath, saveSubchannel, false, 0x55, progress, activity, cancellationToken);
+
+    public Task<Cdi2BinResult> ConvertRedumperStyleAsync(string inputPath, string outputBinPath, string outputCuePath, bool saveSubchannel, IProgress<Cdi2BinProgress>? progress = null, IProgress<string>? activity = null, CancellationToken cancellationToken = default, byte errorFill = 0x55)
+    {
+        if (errorFill is not (0x00 or 0x55)) throw new ArgumentOutOfRangeException(nameof(errorFill), "Error fill must be 0x00 or 0x55.");
+        return ConvertCoreAsync(inputPath, outputBinPath, outputCuePath, saveSubchannel, true, errorFill, progress, activity, cancellationToken);
+    }
+
+    private async Task<Cdi2BinResult> ConvertCoreAsync(string inputPath, string outputBinPath, string outputCuePath, bool saveSubchannel, bool redumperStyle, byte errorFill, IProgress<Cdi2BinProgress>? progress, IProgress<string>? activity, CancellationToken cancellationToken)
     {
         Cdi2BinInspection inspection = await AnalyzeAsync(inputPath, cancellationToken);
         if (inspection.IsDvd)
@@ -174,17 +191,28 @@ public sealed class Cdi2BinService
         byte[] raw = new byte[2352];
         byte[] zeros96 = new byte[96];
         long inputBytes = 0;
+        long omittedPregap = inspection.Tracks[0].PregapSectors;
+        long filledUnreadable = 0;
         try
         {
             await using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using var output = new FileStream(binPartial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using FileStream? subOut = subPartial is null ? null : new FileStream(subPartial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
+            if (redumperStyle)
+                activity?.Report($"Redumper-style output: omit {omittedPregap:N0} stored first-pregap sector(s); bad stored EDC in Mode 1/Form 1 uses a generated header and {errorFill:X2}-filled body.");
+            if (omittedPregap > 0)
+            {
+                inputBytes = checked(omittedPregap * inspection.Tracks[0].StoredSectorSize);
+                input.Position = inputBytes;
+            }
+
             foreach (CdiTrackInspection track in inspection.Tracks)
             {
                 activity?.Report($"Session {track.SessionNumber:00} Track {track.Number:00}: {Describe(track.Kind)}, {track.SectorCount:N0} sector(s), stored {track.StoredSectorSize} bytes/sector.");
                 long firstStoredLba = track.DiscIndex01Lba - track.PregapSectors;
-                for (long i = 0; i < track.SectorCount; i++)
+                long first = track.Number == inspection.Tracks[0].Number ? omittedPregap : 0;
+                for (long i = first; i < track.SectorCount; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     await ReadExactAsync(input, inputSector.AsMemory(0, track.StoredSectorSize), cancellationToken);
@@ -204,6 +232,7 @@ public sealed class Cdi2BinService
                             Buffer.BlockCopy(inputSector, 0, raw, 0, 2352);
                             break;
                     }
+                    if (redumperStyle && FillUnreadableDataSector(raw, track.Kind, lba, errorFill)) filledUnreadable++;
                     await output.WriteAsync(raw, cancellationToken);
                     if (subOut is not null)
                     {
@@ -225,11 +254,14 @@ public sealed class Cdi2BinService
             await output.DisposeAsync();
             await input.DisposeAsync();
 
-            string cueText = BuildCue(Path.GetFileName(bin), inspection);
+            string cueText = BuildCue(Path.GetFileName(bin), inspection, omittedPregap);
             await File.WriteAllTextAsync(cuePartial, cueText, new UTF8Encoding(false), cancellationToken);
             Commit(binPartial, bin); Commit(cuePartial, cue); if (subPartial is not null && sub is not null) Commit(subPartial, sub);
             progress?.Report(new Cdi2BinProgress(inspection.DescriptorOffset, inspection.DescriptorOffset));
-            return new Cdi2BinResult(bin, cue, sub, inspection.OutputSectors, inspection.OutputBytes);
+            long writtenSectors = inspection.OutputSectors - omittedPregap;
+            if (redumperStyle) activity?.Report($"Redumper-style output: {filledUnreadable:N0} unreadable data sector(s) filled; {omittedPregap:N0} first-pregap sector(s) omitted.");
+            return new Cdi2BinResult(bin, cue, sub, writtenSectors, writtenSectors * 2352)
+                { OmittedFirstPregapSectors = omittedPregap, FilledUnreadableSectors = filledUnreadable };
         }
         catch
         {
@@ -277,7 +309,7 @@ public sealed class Cdi2BinService
     private static ParsedTrack ParseTrack(SpanReader r, int session, int fallbackNumber, uint version)
     {
         uint temp = r.ReadUInt32();
-        if (temp != 0) r.Skip(8); // DiscJuggler 4 extended data seen in later images.
+        if (temp != 0) r.Skip(8); // DiscJuggler 4 extended data.
         r.Require(StartMark); r.Require(StartMark);
         r.Skip(3); r.Skip(1);
         int fileNameLength = r.ReadByte();
@@ -376,7 +408,23 @@ public sealed class Cdi2BinService
     }
     private static byte Bcd(int v) => (byte)(((v / 10) << 4) | (v % 10));
 
-    private static string BuildCue(string binName, Cdi2BinInspection inspection)
+    private static bool FillUnreadableDataSector(Span<byte> raw, CdiTrackKind kind, long lba, byte errorFill)
+    {
+        // Match CDEmu's read-error predicate: stored EDC only, Mode 1 and
+        // Mode 2 Form 1. Cooked data, audio, ECC-only faults and Form 2 do
+        // not become read errors under this policy.
+        bool mode1 = kind == CdiTrackKind.Mode1Raw;
+        bool form1 = (kind is CdiTrackKind.Mode2Raw or CdiTrackKind.Mode2Body2336) && (raw[18] & 0x20) == 0;
+        bool invalid = mode1
+            ? CdRawSectorCodec.ComputeEdc(raw[..2064]) != BinaryPrimitives.ReadUInt32LittleEndian(raw[2064..])
+            : form1 && CdRawSectorCodec.ComputeEdc(raw.Slice(16, 2056)) != BinaryPrimitives.ReadUInt32LittleEndian(raw[2072..]);
+        if (!invalid) return false;
+        CdRawSectorCodec.InitializeSector(raw, lba, (byte)(mode1 ? 1 : 2));
+        raw[16..].Fill(errorFill); // Redumper's error body deliberately has no regenerated EDC/ECC.
+        return true;
+    }
+
+    private static string BuildCue(string binName, Cdi2BinInspection inspection, long omittedFirstPregap = 0)
     {
         var sb = new StringBuilder(); sb.AppendLine($"FILE \"{binName.Replace("\"", "''")}\" BINARY");
         int lastSession = -1;
@@ -385,8 +433,9 @@ public sealed class Cdi2BinService
             if (t.SessionNumber != lastSession) { sb.AppendLine($"  REM SESSION {t.SessionNumber:00}"); lastSession = t.SessionNumber; }
             sb.AppendLine($"  REM ORIGINAL_LBA TRACK {t.Number:00} {t.DiscIndex01Lba}");
             sb.AppendLine($"  TRACK {t.Number:00} {(t.Kind == CdiTrackKind.Audio ? "AUDIO" : t.Kind is CdiTrackKind.Mode1Cooked or CdiTrackKind.Mode1Raw ? "MODE1/2352" : "MODE2/2352")}");
-            if (t.PregapSectors > 0) sb.AppendLine($"    INDEX 00 {CueTime(t.OutputIndex01Sector - t.PregapSectors)}");
-            sb.AppendLine($"    INDEX 01 {CueTime(t.OutputIndex01Sector)}");
+            bool omitted = omittedFirstPregap > 0 && t.Number == inspection.Tracks[0].Number;
+            if (t.PregapSectors > 0 && !omitted) sb.AppendLine($"    INDEX 00 {CueTime(t.OutputIndex01Sector - t.PregapSectors - omittedFirstPregap)}");
+            sb.AppendLine($"    INDEX 01 {CueTime(t.OutputIndex01Sector - omittedFirstPregap)}");
         }
         return sb.ToString();
     }

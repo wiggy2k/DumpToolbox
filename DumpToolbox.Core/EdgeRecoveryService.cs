@@ -12,7 +12,8 @@ public sealed record EdgeRecoveryOutcome(
 /// successfully matched targets prove the expected boundaries. Missing edge data
 /// is reconstructed with digital silence first (then FindEnds); a final-audio
 /// overage is only trimmed when the excess bytes are all zero and the target hash
-/// verifies.
+/// verifies. The CUE-aware workflow also searches byte-level zeroed prefixes and
+/// suffixes of anchored first/last audio windows, checking every supplied hash.
 /// </summary>
 public sealed partial class EdgeRecoveryService
 {
@@ -261,6 +262,12 @@ public sealed partial class EdgeRecoveryService
         var updated = results.ToArray();
         var messages = new List<string>();
         long sourceLength = new FileInfo(source).Length;
+
+        if (attemptRepair)
+        {
+            await RepairZeroedOuterAudioEdgesAsync(source, sourceLength, targets, updated, audio,
+                outputRoot, activity, messages, cancellationToken).ConfigureAwait(false);
+        }
 
         if (audio.Length == 1)
         {

@@ -5,6 +5,7 @@ NRG2BIN converts Nero NRG images using the `NERO` and `NER5` metadata formats.
 ## CD images
 
 - DAO and TAO track layouts are supported.
+- “Remove first data-track pregap if present” is enabled by default. It starts the first data track at its stored INDEX 01 and updates BIN/CUE/SUB positions accordingly. Uncheck it to retain that stored pregap; first-track audio pregaps and later session/track gaps are retained.
 - Raw 2352-byte Mode 1, Mode 2 and audio sectors are copied unchanged.
 - Cooked 2048-byte Mode 1 and Mode 2 Form 1 tracks are expanded to raw sectors.
 - 2448-byte sectors contribute 2352 main-channel bytes and can optionally preserve their 96-byte subchannel in a `.sub` file.

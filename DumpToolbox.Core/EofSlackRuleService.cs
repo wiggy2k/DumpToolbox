@@ -17,7 +17,12 @@ public sealed record EofSlackRule(
     string SystemIdMatch,
     long DeltaSectors,
     string Confidence,
-    EofSlackApplyMode ApplyMode = EofSlackApplyMode.Direct);
+    EofSlackApplyMode ApplyMode = EofSlackApplyMode.Direct,
+    int BufferSectorCount = 0,
+    int BufferSectorOffsetStep = 0,
+    int TailBlockSize = 2048,
+    long MinimumFileLengthBytes = 0,
+    bool RequireSameFileSource = false);
 
 public sealed record EofSlackRuleSet(
     string FilePath,
@@ -37,9 +42,9 @@ public sealed record EofSlackAmbiguityDecision(
 
 
 /// <summary>
-/// Runtime-configurable mastering EOF-slack rules.  The application contains
-/// no mastering-signature selection logic: rules are loaded from the external
-/// EOFSlackRules.ini beside the executable each time resurrection runs.
+/// Runtime-configurable mastering EOF-slack rules loaded from EOFSlackRules.ini.
+/// Version-specific selection remains external; strong-hash recovery can also
+/// project enabled Easy CD Creator observations into bounded family candidates.
 /// </summary>
 public static class EofSlackRuleService
 {
@@ -126,6 +131,7 @@ public static class EofSlackRuleService
             return new EofSlackRuleSet(ExternalFilePath, false, Array.Empty<EofSlackRule>(), warnings);
         }
 
+        AddVersionedDefaultRules(sections);
         bool globallyEnabled = GetBool(sections, "EOF-SlackData-Fix", "Enabled", true);
         var rules = new List<EofSlackRule>();
         foreach ((string sectionName, Dictionary<string, string> values) in sections
@@ -167,10 +173,57 @@ public static class EofSlackRuleService
             if (GetBool(values, "RequireExpectedHash", false))
                 applyMode = EofSlackApplyMode.HashTrial;
 
-            rules.Add(new EofSlackRule(sectionName, name, app, dataPreparer, system, delta, confidence, applyMode));
+            if (!int.TryParse(Get(values, "BufferSectorCount", "0"), out int bufferCount) || bufferCount < 0 || bufferCount > 512 ||
+                !int.TryParse(Get(values, "BufferSectorOffsetStep", "0"), out int offsetStep) || offsetStep > 0 || offsetStep < -64 ||
+                (offsetStep != 0 && (bufferCount == 0 || applyMode != EofSlackApplyMode.HashTrial)))
+            {
+                warnings.Add($"[{sectionName}] ignored: buffered offsets require a bounded sector count, non-positive offset step and HashTrial mode.");
+                continue;
+            }
+            if (!int.TryParse(Get(values, "TailBlockSize", "2048"), out int tailBlockSize) || tailBlockSize is not (512 or 1024 or 2048) ||
+                !long.TryParse(Get(values, "MinimumFileLengthBytes", "0"), out long minimumFileLength) || minimumFileLength < 0 ||
+                ((tailBlockSize != 2048 || minimumFileLength > 0 || GetBool(values, "RequireSameFileSource", false)) && applyMode != EofSlackApplyMode.HashTrial))
+            {
+                warnings.Add($"[{sectionName}] ignored: bounded file-tail rules require 512/1024/2048-byte blocks, a nonnegative minimum file length and HashTrial mode.");
+                continue;
+            }
+            rules.Add(new EofSlackRule(sectionName, name, app, dataPreparer, system, delta, confidence, applyMode, bufferCount, offsetStep,
+                tailBlockSize, minimumFileLength, GetBool(values, "RequireSameFileSource", false)));
         }
 
         return new EofSlackRuleSet(ExternalFilePath, globallyEnabled, rules, warnings);
+    }
+
+    private static void AddVersionedDefaultRules(Dictionary<string, Dictionary<string, string>> sections)
+    {
+        // Older generated catalogs predate this candidate. Supply just the new
+        // embedded section in memory; preserve the user's INI and any explicit
+        // override (including Enabled=false). Unversioned/custom catalogs are
+        // left alone, as are omissions in catalogs already at version 9.
+        const string section = "RuleFoxBurner31";
+        if (sections.ContainsKey(section) ||
+            !sections.TryGetValue("EOF-SlackData-Fix", out var general) ||
+            !int.TryParse(Get(general, "FormatVersion"), out int version) || version is < 1 or >= 9) return;
+
+        using Stream? stream = typeof(EofSlackRuleService).Assembly.GetManifestResourceStream(EmbeddedDefaultName);
+        if (stream is null) return;
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool inside = false;
+        while (reader.ReadLine() is string raw)
+        {
+            string line = raw.Trim();
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                if (inside) break;
+                inside = line.Equals("[" + section + "]", StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+            if (!inside || line.Length == 0 || line.StartsWith(';') || line.StartsWith('#')) continue;
+            int equals = line.IndexOf('=');
+            if (equals > 0) values[line[..equals].Trim()] = line[(equals + 1)..].Trim();
+        }
+        if (values.Count > 0) sections.Add(section, values);
     }
 
     public static IReadOnlyList<EofSlackRule> FindMatches(
@@ -182,9 +235,39 @@ public static class EofSlackRuleService
         if (!ruleSet.Enabled)
             return Array.Empty<EofSlackRule>();
 
+        // A family fallback can repeat a version-specific recipe. Test it once,
+        // retaining the stronger verification requirement when either requests it.
         return ruleSet.Rules
             .Where(rule => Matches(rule, systemId, applicationId, dataPreparerId))
+            .GroupBy(rule => (rule.DeltaSectors, rule.BufferSectorCount, rule.BufferSectorOffsetStep,
+                rule.TailBlockSize, rule.MinimumFileLengthBytes, rule.RequireSameFileSource))
+            .Select(group => group.Any(rule => rule.ApplyMode == EofSlackApplyMode.HashTrial)
+                ? group.First() with { ApplyMode = EofSlackApplyMode.HashTrial }
+                : group.First())
             .ToArray();
+    }
+
+    internal static IReadOnlyList<EofSlackRule> FindFamilyHashTrialFallbacks(EofSlackRuleSet ruleSet,
+        string systemId, string applicationId, string dataPreparerId)
+    {
+        if (!ruleSet.Enabled || !applicationId.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) &&
+            !dataPreparerId.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase)) return [];
+        var result = new List<EofSlackRule>();
+        foreach (var rule in ruleSet.Rules.Where(r => r.ApplicationContains.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(r => Matches(r, systemId, applicationId, dataPreparerId)))
+        {
+            var fallback = rule with { Section = "FamilyFallback-" + rule.Section,
+                Name = "Easy CD Creator family trial: " + rule.Name, ApplyMode = EofSlackApplyMode.HashTrial };
+            result.Add(fallback);
+            // The 2592/27 cached-sector layout generalizes to the known 2688/28, 2976/31 and 3072/32 deltas. This
+            // remains a hash-only trial.
+            if (rule.BufferSectorCount == 0 && rule.DeltaSectors is >= 2592 and <= 49152 && rule.DeltaSectors % 96 == 0)
+                result.Add(fallback with { Section = fallback.Section + "-Cached",
+                    Name = $"Easy CD Creator cached-sector family trial: delta {rule.DeltaSectors}, period {rule.DeltaSectors / 96}, step -4",
+                    BufferSectorCount = (int)(rule.DeltaSectors / 96), BufferSectorOffsetStep = -4 });
+        }
+        return result.DistinctBy(r => (r.DeltaSectors, r.BufferSectorCount, r.BufferSectorOffsetStep,
+            r.TailBlockSize, r.MinimumFileLengthBytes, r.RequireSameFileSource)).ToArray();
     }
 
     private static bool Matches(EofSlackRule rule, string systemId, string applicationId, string dataPreparerId)

@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using DumpToolbox.Core.Mastering;
 
 namespace DumpToolbox.Core;
@@ -8,7 +9,8 @@ public enum JolietFileVersioning
 {
     Unspecified,
     Version1,
-    None
+    None,
+    MatchPrimary
 }
 
 public sealed record JolietNamingProfile(
@@ -150,8 +152,41 @@ public static class JolietNamingRuleService
         return FindMatch(set, resolvedIdentity);
     }
 
+    public static bool IsCeQuadratIdentity(IsoMasteringIdentity identity)
+        => identity.DataPreparerId.Contains("CEQUADRAT", StringComparison.OrdinalIgnoreCase) ||
+           identity.DataPreparerId.Contains("CEQUDRAT", StringComparison.OrdinalIgnoreCase) ||
+           identity.DataPreparerId.Contains("WINONCD", StringComparison.OrdinalIgnoreCase);
+
     internal static JolietNamingProfile? FindMatch(JolietNamingRuleSet set, IsoMasteringIdentity identity)
-        => set.Enabled ? set.Profiles.FirstOrDefault(profile => Matches(profile, identity)) : null;
+    {
+        var profile = set.Enabled ? set.Profiles.FirstOrDefault(profile => Matches(profile, identity)) : null;
+        // Older external rule files lack this formatter entry. An explicit
+        // matching profile (or a globally disabled rule set) remains authoritative.
+        if (profile is null && set.Enabled && Regex.IsMatch(identity.DataPreparerId.Trim(),
+            @"^CD WIZARD \(C\) VOB [12][0-9]{3}(?:,\s*[0-9]{2,4})?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            profile = new("BuiltInVobCdWizard", "VOB CD Wizard", "", "CD WIZARD (C) VOB", "*",
+                new HashSet<string>(["Level1", "Level2", "PunctuationElision", "SeparatorInsensitive", "NumericAlias"], StringComparer.OrdinalIgnoreCase),
+                JolietFileVersioning.None, JolietRecordOrdering.PreservePrimaryRecordOrder, JolietPathTableOrdering.CaseSensitiveUcs2Identifier);
+        // K3b's formatter identity is distinct from the mkisofs application
+        // stamp. The verified 0.9 convention omits Joliet file versions even
+        // when primary identifiers have ;1. Limit this policy to the observed
+        // software version and require both independent identity fields.
+        // Existing matching profiles and a globally disabled rule set win.
+        if (profile is null && set.Enabled &&
+            identity.SystemId.Trim().Equals("LINUX", StringComparison.OrdinalIgnoreCase) &&
+            identity.DataPreparerId.Trim().Equals("K3b - Version 0.9", StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(identity.ApplicationId.Trim(), @"^K3B THE CD KREATOR VERSION 0\.9(?:\s|$)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            profile = new("BuiltInK3b09", "K3b 0.9", "K3B THE CD KREATOR VERSION 0.9", "K3b - Version 0.9", "LINUX",
+                new HashSet<string>(["Level1", "Level2", "PunctuationElision", "SeparatorInsensitive", "NumericAlias"], StringComparer.OrdinalIgnoreCase),
+                JolietFileVersioning.None, JolietRecordOrdering.CaseSensitiveUcs2Identifier, JolietPathTableOrdering.CaseSensitiveUcs2Identifier);
+        // Existing installations may have an older INI without ordering fields.
+        // Fill only unspecified CeQuadrat policy; explicit user values win.
+        if (profile is not null && IsCeQuadratIdentity(identity))
+            profile = profile with { RecordOrdering = profile.RecordOrdering ?? JolietRecordOrdering.AccentFoldedCaseSensitiveIdentifier,
+                PathTableOrdering = profile.PathTableOrdering ?? JolietPathTableOrdering.CaseSensitiveUcs2Identifier };
+        return profile;
+    }
 
     public static bool ProfileAllows(JolietNamingProfile? profile, string method)
         => profile is null || profile.Methods.Contains(method) || profile.Methods.Contains("All");
@@ -185,7 +220,7 @@ public static class JolietNamingRuleService
         try
         {
             using var fs=new FileStream(inspection.EffectiveSkeletonPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
-            long physicalLba=inspection.BaseLba+16;
+            long physicalLba=inspection.SourceKind == SkeletonSourceKind.DiscImageCreator ? 16 : inspection.BaseLba+16;
             byte[] payload=new byte[2048];
             if (inspection.ImageKind==SkeletonImageKind.Cooked2048)
             {

@@ -9,6 +9,64 @@ public sealed class Nrg2BinServiceTests
     private const int CookedSectorSize = 2048;
     private const int RawSectorSize = 2352;
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task FirstDataPregapRemovalIsDefaultOnAndCanBeDisabled(bool audio, bool remove)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "nrg-gap-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            int size = audio ? RawSectorSize : CookedSectorSize;
+            using var image = new MemoryStream();
+            WriteRepeated(image, 150 * size, 0xEE);
+            byte[] data = new byte[18 * size];
+            data[0] = 0x42;
+            "CD001"u8.CopyTo(data.AsSpan(16 * size + 1));
+            image.Write(data);
+            long chain = image.Position;
+            WriteChunk(image, "CUEX", BuildCuex(((byte)(audio ? 1 : 0x41), 1, 0, -150),
+                ((byte)(audio ? 1 : 0x41), 1, 1, 0), ((byte)(audio ? 1 : 0x41), 0xAA, 1, 18)));
+            byte[] dao = new byte[64]; dao[20] = 1; dao[21] = 1;
+            WriteDaoxTrack(dao.AsSpan(22), size, (ushort)(audio ? 0x0700 : 0), 0, 150L * size, chain);
+            WriteChunk(image, "DAOX", dao); WriteChunk(image, "SINF", BigEndian32(1)); WriteChunk(image, "END!", []);
+            image.Write("NER5"u8); byte[] offset = new byte[8]; BinaryPrimitives.WriteUInt64BigEndian(offset, (ulong)chain); image.Write(offset);
+            string source = Path.Combine(directory, "source.nrg"), bin = Path.Combine(directory, "output.bin");
+            await File.WriteAllBytesAsync(source, image.ToArray());
+            if (!audio && remove)
+            {
+                var prepared = await SourceDiscImagePreparation.PrepareAsync(source);
+                Assert.False(prepared.ExactRawSectors);
+                Assert.Equal(data, await File.ReadAllBytesAsync(prepared.Path));
+                Assert.Equal(image.ToArray(), await File.ReadAllBytesAsync(source));
+                Assert.Equal(prepared.Path, (await SourceDiscImagePreparation.PrepareAsync(source)).Path);
+            }
+            var layouts = new List<Nrg2BinInspection>();
+            var service = new Nrg2BinService { InspectionCompleted = layouts.Add };
+            var inspection = remove ? await service.AnalyzeAsync(source) : await service.AnalyzeAsync(source, removeFirstTrackGap: false);
+            bool omitted = remove && !audio;
+            Assert.Equal(omitted ? 18 : 168, inspection.OutputSectors);
+            Assert.Equal(omitted ? 150L * size : 0, inspection.Tracks[0].SourceOffset);
+            Assert.Equal(omitted ? 0 : 150, inspection.Tracks[0].OutputIndex01Sector);
+            layouts.Clear();
+            if (remove) await service.ConvertAsync(source, bin);
+            else await service.ConvertAsync(source, bin, removeFirstTrackGap: false);
+            Assert.Equal(inspection.Tracks, Assert.Single(layouts).Tracks);
+            byte[] output = await File.ReadAllBytesAsync(bin);
+            Assert.Equal(inspection.OutputSectors * RawSectorSize, output.LongLength);
+            string cue = await File.ReadAllTextAsync(Path.ChangeExtension(bin, ".cue"));
+            Assert.Contains(omitted ? "INDEX 01 00:00:00" : "INDEX 01 00:02:00", cue);
+            if (!audio)
+            {
+                Assert.Equal("CD001", Encoding.ASCII.GetString(output, (omitted ? 16 : 166) * RawSectorSize + 17, 5));
+                Assert.Equal(new byte[] { 0, 2, 0 }, output.AsSpan((omitted ? 0 : 150) * RawSectorSize + 12, 3).ToArray());
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Fact]
     public async Task DaoMixedModeConversionRebuildsThreeSecondScrambledTrack2Pregap()
     {
@@ -150,3 +208,5 @@ public sealed class Nrg2BinServiceTests
 
     private static string NormalizeNewlines(string value) => value.Replace("\r\n", "\n", StringComparison.Ordinal);
 }
+
+

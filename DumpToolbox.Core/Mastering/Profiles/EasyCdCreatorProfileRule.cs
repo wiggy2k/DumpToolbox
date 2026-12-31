@@ -8,6 +8,9 @@ internal static class EasyCdCreatorProfileRule
         if (!evidence.ApplicationIdentifier.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase))
             return false;
 
+        // These are starting hypotheses, not version-determined bytes. Native
+        // captures from the same build contain different supplementary values.
+        // Direct SVD evidence takes precedence; otherwise require full hashes.
         byte rootFileNumber = evidence.ApplicationIdentifier.Contains(
             "EASY CD CREATOR 4.2 (292)", StringComparison.OrdinalIgnoreCase)
             ? (byte)0x2D
@@ -15,13 +18,13 @@ internal static class EasyCdCreatorProfileRule
 
         builder.AddName("Easy CD Creator");
         builder.SupplementaryRootXaFileNumber = rootFileNumber;
-        // Updated cross-disc evidence shows that Easy CD Creator preserves both the
-        // primary ISO9660 directory-record sequence and primary path-table numbering in
-        // its supplementary tree.
-        builder.JolietRecordOrdering = JolietRecordOrdering.PreservePrimaryRecordOrder;
+        // Cross-disc evidence preserves primary positions except extension order
+        // within identical primary stems. Long-name aliases remain separate groups;
+        // grouping by the Joliet stem would incorrectly move their records.
+        builder.JolietRecordOrdering = JolietRecordOrdering.PrimaryOrderWithSortedExtensions;
         builder.JolietPathTableOrdering = JolietPathTableOrdering.PreservePrimaryDirectoryOrder;
-        builder.AddRule($"Easy CD Creator supplementary-root XA file number 0x{rootFileNumber:X2}");
-        builder.AddRule("Easy CD Creator supplementary records and path table retain primary ISO9660 order");
+        builder.AddRule($"Easy CD Creator initial supplementary-root XA hypothesis 0x{rootFileNumber:X2}; the unlogged value requires target verification");
+        builder.AddRule("Easy CD Creator retains primary order and path-table numbering, sorting extensions within identical primary file stems");
         return true;
     }
 }

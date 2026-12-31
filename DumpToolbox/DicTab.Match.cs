@@ -207,7 +207,7 @@ public partial class MainWindow
                 if (donor.RequiredPayloadsApplied > 0)
                     AppendDicLog($"Mandatory donor requirement satisfied: copied {donor.RequiredPayloadsApplied:N0} required ISO 9660 payload region(s) directly from the donor image.");
                 if (donor.OptionalExactnessRegionsApplied > 0)
-                    AppendDicLog($"Optional exactness recovery: copied {donor.OptionalExactnessRegionsApplied:N0} assumed/unproven region(s) directly from the same-disc donor.");
+                    AppendDicLog($"Filled {donor.OptionalExactnessRegionsApplied:N0} regions that the logs could not fully reconstruct, using the matching donor image. The rebuilt image still needs a full hash check.");
             }
             else
             {

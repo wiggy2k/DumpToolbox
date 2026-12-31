@@ -21,11 +21,19 @@ public sealed partial class SkeletonResurrectionService
         IProgress<string>? activity = null,
         CancellationToken cancellationToken = default,
         Func<EofSlackAmbiguityRequest, CancellationToken, Task<EofSlackAmbiguityDecision>>? eofSlackAmbiguityResolver = null,
-        IProgress<NeroSystemAreaRecoveryProgress>? neroSystemAreaProgress = null)
+        IProgress<NeroSystemAreaRecoveryProgress>? neroSystemAreaProgress = null,
+        bool deferEofRecovery = false)
     {
+        inspection = DicVerifiedDonorMetadata.PreserveVerifiedLoggedFaults(inspection, activity, cancellationToken);
         IReadOnlyDictionary<string, SkeletonSourceMatch> effectiveMatches = matches;
         IReadOnlyList<SkeletonSourceMatch> generatedGapMatches = RecoverKnownGaps(inspection)
-            .Where(match => !effectiveMatches.ContainsKey(match.Entry.Path))
+            .Where(match => !effectiveMatches.ContainsKey(match.Entry.Path) ||
+                // The GAP manifest proves every logical byte of this recipe.
+                // A supplied source has the same logical bytes, but ordinary
+                // insertion would regenerate EDC/ECC and lose Redumper's native
+                // full-body 0x55 read-error replacements. Retain that recorded
+                // framing regardless of whether a GAP source was also matched.
+                match.GeneratedGapRecovery?.GeneratedFill55Lbas.Count > 0)
             .ToArray();
         if (generatedGapMatches.Count > 0)
         {
@@ -56,6 +64,7 @@ public sealed partial class SkeletonResurrectionService
                 $"32 KiB payload SHA-1 {generated.Sha1} MATCH");
         }
 
+        ValidateAssociatedHashCoverage(inspection, effectiveMatches);
         long skeletonLength = new FileInfo(inspection.EffectiveSkeletonPath).Length;
         RedumperDatTarget? expectedDatTarget = inspection.SourceKind == SkeletonSourceKind.Redumper
             ? TryResolveExpectedRedumperDatTarget(
@@ -64,6 +73,9 @@ public sealed partial class SkeletonResurrectionService
                 activity,
                 cancellationToken)
             : null;
+        if (inspection.Entries.Any(entry => entry.IsoDeclaredDataLength is not null) && expectedDatTarget is null)
+            throw new InvalidOperationException(
+                "Rebuilding file extents at the image boundary requires a matching Redumper .log with the original image size, CRC32, MD5 and SHA-1. No boundary-limited rebuild will be accepted without that verification.");
         bool hasUsableRedumperCrc = expectedDatTarget is not null &&
             uint.TryParse(expectedDatTarget.Crc32, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out _);
         int missingBeforeGeneratedSystemArea = CountMissingRequired(inspection, effectiveMatches);
@@ -128,7 +140,8 @@ public sealed partial class SkeletonResurrectionService
                 cancellationToken,
                 eofSlackAmbiguityResolver,
                 expectedDatTarget,
-                neroSystemAreaProgress),
+                neroSystemAreaProgress,
+                deferEofRecovery),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -142,7 +155,8 @@ public sealed partial class SkeletonResurrectionService
         CancellationToken cancellationToken,
         Func<EofSlackAmbiguityRequest, CancellationToken, Task<EofSlackAmbiguityDecision>>? eofSlackAmbiguityResolver,
         RedumperDatTarget? expectedDatTarget,
-        IProgress<NeroSystemAreaRecoveryProgress>? neroSystemAreaProgress)
+        IProgress<NeroSystemAreaRecoveryProgress>? neroSystemAreaProgress,
+        bool deferEofRecovery)
     {
         if (string.IsNullOrWhiteSpace(outputPath))
             throw new ArgumentException("Choose an output filename.", nameof(outputPath));
@@ -192,18 +206,51 @@ public sealed partial class SkeletonResurrectionService
                     activity,
                     cancellationToken);
 
-            // Reproduce deterministic post-EOF residue using external mastering rules
-            // in the DICSimulator oracle corpus for narrowly identified Easy CD Creator /
-            // Roxio mastering environments. This is intentionally a post-pass: every
-            // ordinary source payload has already been restored, so LBA-delta donors are
-            // read from the reconstructed image itself. Both SkeleTool and the built-in
-            // DIC path pass through this shared resurrection service.
-            // Restore ISOCD/Pantaray trademark sectors declared by the PVD FS/TM
-            // Application Use record. These bytes are outside ordinary filesystem
-            // files, so both DIC and SkeleTool need this shared post-pass.
+            // Apply post-EOF rules after restoring ordinary file payloads so donor sectors can be read from the
+            // reconstructed image. DIC and SkeleTool also restore PVD-declared ISOCD/Pantaray trademark sectors
+            // outside the filesystem.
             ApplyIsoCdTrademarkPayload(inspection, partial, activity, cancellationToken);
 
-            ApplyMasteringEofResidue(
+            // Native XA framing is already applied. The supplementary root's
+            // filesystem XA object number can still be absent from primary-only
+            // logs, even for discs with no applicable EOF-slack observations.
+            bool verifiedEarlyMetadata = false;
+            if (!deferEofRecovery && inspection.SourceKind == SkeletonSourceKind.DiscImageCreator &&
+                TryReadPrimaryVolumeDescriptorIdentity(inspection, partial, out _, out _, out string footerPreparer, cancellationToken) &&
+                (footerPreparer.Contains("CEQUADRAT", StringComparison.OrdinalIgnoreCase) ||
+                 footerPreparer.Contains("CEQUDRAT", StringComparison.OrdinalIgnoreCase) ||
+                 footerPreparer.Contains("WINONCD", StringComparison.OrdinalIgnoreCase)))
+                verifiedEarlyMetadata = new DicDonorImageService().TryRecoverUniqueFooterBeforeEofAsync(inspection,
+                    partial, activity, cancellationToken).GetAwaiter().GetResult() is not null;
+            if (!deferEofRecovery && inspection.SourceKind == SkeletonSourceKind.DiscImageCreator &&
+                !verifiedEarlyMetadata &&
+                TryReadPrimaryVolumeDescriptorIdentity(inspection, partial, out string rootSystem, out string rootApplication, out _, cancellationToken) &&
+                (rootApplication.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) ||
+                 rootSystem.Equals("CD-RTOS CD-BRIDGE", StringComparison.OrdinalIgnoreCase)))
+            {
+                verifiedEarlyMetadata = new DicRootXaRecoveryService().TryRecoverBeforeEofAsync(inspection, partial, null,
+                    activity, cancellationToken).GetAwaiter().GetResult() is not null;
+                if (!verifiedEarlyMetadata && string.IsNullOrWhiteSpace(rootApplication) &&
+                    rootSystem.Equals("CD-RTOS CD-BRIDGE", StringComparison.OrdinalIgnoreCase))
+                    verifiedEarlyMetadata = new DicUniformJolietXaRecoveryService().TryRecoverBeforeEofAsync(inspection,
+                        partial, activity, cancellationToken).GetAwaiter().GetResult() is not null;
+                if (verifiedEarlyMetadata)
+                    activity?.Report("DIC METADATA: Unlogged supplementary XA file-number fields verified against size and every supplied target hash; EOF slack trials skipped.");
+            }
+
+            if (!deferEofRecovery && !verifiedEarlyMetadata && inspection.SourceKind == SkeletonSourceKind.DiscImageCreator)
+                verifiedEarlyMetadata = new DicJolietRootParentLengthRecoveryService().TryRecoverAsync(inspection,
+                    partial, activity, cancellationToken).GetAwaiter().GetResult() is not null;
+
+            if (!deferEofRecovery && !verifiedEarlyMetadata && inspection.SourceKind == SkeletonSourceKind.DiscImageCreator)
+                verifiedEarlyMetadata = new DicContinuousReadSlackRecoveryService().TryRecoverAsync(inspection, matches,
+                    partial, progress: activity, cancellationToken: cancellationToken).GetAwaiter().GetResult() is not null;
+
+            if (!deferEofRecovery && !verifiedEarlyMetadata && expectedDatTarget is not null)
+                verifiedEarlyMetadata = TrySourceImageEofSlack(inspection, matches, partial,
+                    expectedDatTarget, activity, cancellationToken);
+
+            if (!deferEofRecovery && !verifiedEarlyMetadata) ApplyMasteringEofResidue(
                 inspection,
                 matches,
                 partial,
@@ -276,11 +323,14 @@ public sealed partial class SkeletonResurrectionService
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            bool boundaryLimited = inspection.Entries.Any(entry => entry.IsoDeclaredDataLength is not null);
+            if (boundaryLimited)
+                VerifyRedumperDatTarget(partial, expectedDatTarget!, activity, cancellationToken, requireMatch: true);
             if (File.Exists(output))
                 File.Delete(output);
             File.Move(partial, output);
 
-            if (expectedDatTarget is not null)
+            if (expectedDatTarget is not null && !boundaryLimited)
                 VerifyRedumperDatTarget(output, expectedDatTarget, activity, cancellationToken);
 
             progress?.Report(new SkeletonResurrectionProgress(
@@ -436,7 +486,8 @@ public sealed partial class SkeletonResurrectionService
         string outputPath,
         RedumperDatTarget expected,
         IProgress<string>? activity,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool requireMatch = false)
     {
         activity?.Report($"Redumper DAT verification: hashing rebuilt image '{Path.GetFileName(outputPath)}'...");
 
@@ -462,34 +513,9 @@ public sealed partial class SkeletonResurrectionService
         ReportDatValue(activity, "CRC32", expected.Crc32, crc, crcMatch);
         ReportDatValue(activity, "MD5", expected.Md5, md5, md5Match);
         ReportDatValue(activity, "SHA-1", expected.Sha1, sha1, sha1Match);
-    }
-
-    private static bool HasExpectedImageHashes(SkeletonInspectionResult inspection) =>
-        !string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32) ||
-        !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) ||
-        !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1);
-
-
-    private static bool ExpectedInspectionHashesMatch(SkeletonInspectionResult inspection, string crc, string md5, string sha1)
-    {
-        bool any = false;
-        bool ok = true;
-        if (!string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32))
-        {
-            any = true;
-            ok &= string.Equals(crc, inspection.ExpectedImageCrc32, StringComparison.OrdinalIgnoreCase);
-        }
-        if (!string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5))
-        {
-            any = true;
-            ok &= string.Equals(md5, inspection.ExpectedImageMd5, StringComparison.OrdinalIgnoreCase);
-        }
-        if (!string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1))
-        {
-            any = true;
-            ok &= string.Equals(sha1, inspection.ExpectedImageSha1, StringComparison.OrdinalIgnoreCase);
-        }
-        return any && ok;
+        if (requireMatch && !allMatch)
+            throw new InvalidDataException(
+                "The boundary-limited rebuild does not match every original target hash. The candidate was rejected; no output was accepted.");
     }
 
     private sealed record EofSlackTrialResult(EofSlackRule? Rule, bool ExpectedHashesMatched);
@@ -503,60 +529,84 @@ public sealed partial class SkeletonResurrectionService
         IProgress<string>? activity,
         CancellationToken cancellationToken)
     {
-        string backup = imagePath + ".eofbaseline";
-        File.Copy(imagePath, backup, overwrite: true);
+        var hashService = new HashCalculationService();
+        var baseline = hashService.CalculateAsync(imagePath, new(Crc32: true, Md5: true, Sha1: true),
+            cancellationToken: cancellationToken).GetAwaiter().GetResult();
+        bool Matches(HashCalculationResult actual) => expectedDatTarget is not null
+            ? actual.FileLength == expectedDatTarget.Size &&
+              string.Equals(actual.Hashes["CRC32"], expectedDatTarget.Crc32, StringComparison.OrdinalIgnoreCase) &&
+              string.Equals(actual.Hashes["MD5"], expectedDatTarget.Md5, StringComparison.OrdinalIgnoreCase) &&
+              string.Equals(actual.Hashes["SHA-1"], expectedDatTarget.Sha1, StringComparison.OrdinalIgnoreCase)
+            : DicTargetVerification.HasExpectedHashes(inspection) && DicTargetVerification.MatchesHashes(inspection, actual);
+        bool baselineMatches = Matches(baseline);
+        activity?.Report($"EOF slack trial [Default] zero-filled residue: {(baselineMatches ? "DESTINATION HASH MATCH" : "no match")}");
+        if (baselineMatches) return new(null, true);
+        bool hasExpectedCrc = uint.TryParse(expectedDatTarget?.Crc32 ?? inspection.ExpectedImageCrc32,
+            NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint expectedCrc);
+        var screen = new ImageCrc32Patches(baseline.FileLength, Convert.ToUInt32(baseline.Hashes["CRC32"], 16));
+        var tried = new HashSet<string>(StringComparer.Ordinal);
+        string candidatePath = imagePath + $".{Guid.NewGuid():N}.eof-hash-candidate";
+        bool strongTarget = expectedDatTarget is not null || !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) ||
+            !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1);
         try
         {
-            HashCalculationResult baseline = new HashCalculationService().CalculateAsync(
-                imagePath,
-                new HashCalculationOptions(Crc32: true, Md5: true, Sha1: true),
-                cancellationToken: cancellationToken).GetAwaiter().GetResult();
-            string baselineCrc = baseline.Hashes["CRC32"];
-            string baselineMd5 = baseline.Hashes["MD5"];
-            string baselineSha1 = baseline.Hashes["SHA-1"];
-            bool baselineMatches = expectedDatTarget is not null
-                ? baseline.FileLength == expectedDatTarget.Size &&
-                  string.Equals(baselineCrc, expectedDatTarget.Crc32, StringComparison.OrdinalIgnoreCase) &&
-                  string.Equals(baselineMd5, expectedDatTarget.Md5, StringComparison.OrdinalIgnoreCase) &&
-                  string.Equals(baselineSha1, expectedDatTarget.Sha1, StringComparison.OrdinalIgnoreCase)
-                : ExpectedInspectionHashesMatch(inspection, baselineCrc, baselineMd5, baselineSha1);
-            activity?.Report($"EOF slack trial [Default] zero-filled residue: {(baselineMatches ? "DESTINATION HASH MATCH" : "no match")}");
-            if (baselineMatches)
-                return new EofSlackTrialResult(null, ExpectedHashesMatched: true);
-
-            foreach (EofSlackRule candidate in rules)
+            foreach (var rule in rules)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                File.Copy(backup, imagePath, overwrite: true);
-                ApplyMasteringEofResidueRule(inspection, matches, imagePath, candidate, activity: null, cancellationToken);
-
-                HashCalculationResult actual = new HashCalculationService().CalculateAsync(
-                    imagePath,
-                    new HashCalculationOptions(Crc32: true, Md5: true, Sha1: true),
-                    cancellationToken: cancellationToken).GetAwaiter().GetResult();
-
-                string crc = actual.Hashes["CRC32"];
-                string md5 = actual.Hashes["MD5"];
-                string sha1 = actual.Hashes["SHA-1"];
-                bool matchesExpected = expectedDatTarget is not null
-                    ? actual.FileLength == expectedDatTarget.Size &&
-                      string.Equals(crc, expectedDatTarget.Crc32, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(md5, expectedDatTarget.Md5, StringComparison.OrdinalIgnoreCase) &&
-                      string.Equals(sha1, expectedDatTarget.Sha1, StringComparison.OrdinalIgnoreCase)
-                    : ExpectedInspectionHashesMatch(inspection, crc, md5, sha1);
-
-                activity?.Report($"EOF slack trial [{candidate.Section}] {candidate.Name}, delta {candidate.DeltaSectors:N0}: {(matchesExpected ? "DESTINATION HASH MATCH" : "no match")}");
-                if (matchesExpected)
-                    return new EofSlackTrialResult(candidate, ExpectedHashesMatched: true);
+                var patches = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, cancellationToken, out var overlay);
+                var variants = new List<(string Label, IReadOnlyList<ImageBytePatch> Patches)> { (rule.Name, patches) };
+                if (strongTarget && rule.BufferSectorCount > 0 && rule.BufferSectorOffsetStep == -4 &&
+                    rule.ApplicationContains.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase))
+                {
+                    var recursive = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, cancellationToken, out _, recursivePrefix: true);
+                    if (recursive.Count > 0) variants.Add((rule.Name + " + recursive XA cache prefix", recursive));
+                    var generic = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, cancellationToken, out _, recursivePrefix: true, cachedGenericXa: true);
+                    if (generic.Count > 0) variants.Add((rule.Name + " + recursive cache with generic XA data subheader", generic));
+                    var empty = PreviewEmptyFileCachedSuffix(inspection, matches, imagePath, imagePath, rule, cancellationToken, overlay);
+                    if (empty.Count > 0) variants.Add((rule.Name + " + empty-file cached eight-byte suffix",
+                        patches.Concat(empty).GroupBy(p => p.Offset).Select(g => g.First()).ToArray()));
+                }
+                if (strongTarget && rule.BufferSectorOffsetStep == 0 && rule.TailBlockSize == 2048 &&
+                    rule.ApplicationContains.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase))
+                {
+                    var empty = PreviewEmptyFileCachedSuffix(inspection, matches, imagePath, imagePath, rule, cancellationToken, overlay);
+                    if (empty.Count > 0) variants.Add((rule.Name + " + unshifted empty-file cached eight-byte suffix",
+                        patches.Concat(empty).GroupBy(p => p.Offset).Select(g => g.First()).ToArray()));
+                }
+                if (strongTarget && rule.ApplicationContains.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) &&
+                    inspection.DicNativeZeroXaEofHeaders.Count > 0)
+                {
+                    var scoped = new List<(string Label, IReadOnlyList<ImageBytePatch> Patches)>();
+                    foreach (var variant in variants)
+                    {
+                        var kept = RetainNativeZeroXaEofSlack(inspection, imagePath, variant.Patches, cancellationToken);
+                        if (kept.Count > 0 && kept.Count < variant.Patches.Count)
+                            scoped.Add((variant.Label + " + retain native zero-XA partial tails", kept));
+                    }
+                    variants.InsertRange(0, scoped);
+                }
+                foreach (var variant in variants)
+                {
+                    if (variant.Patches.Count == 0 || !tried.Add(DicCombinedMetadata.CandidateFingerprint(variant.Patches))) continue;
+                    if (hasExpectedCrc && screen.Calculate(variant.Patches) != expectedCrc)
+                    {
+                        activity?.Report($"EOF slack trial [{rule.Section}] {variant.Label}, delta {rule.DeltaSectors:N0}: CRC32 mismatch; skipped image copy and strong hashing");
+                        continue;
+                    }
+                    new DicLogImportService().MaterializeJolietPreviewAsync(imagePath, candidatePath,
+                        new(new(true, 0, 0, 0, variant.Label, []), variant.Patches), cancellationToken: cancellationToken).GetAwaiter().GetResult();
+                    var actual = hashService.CalculateAsync(candidatePath, new(Crc32: true, Md5: true, Sha1: true),
+                        cancellationToken: cancellationToken).GetAwaiter().GetResult();
+                    bool matched = Matches(actual);
+                    activity?.Report($"EOF slack trial [{rule.Section}] {variant.Label}, delta {rule.DeltaSectors:N0}: {(matched ? "DESTINATION HASH MATCH" : "no match")}");
+                    if (!matched) continue;
+                    File.Move(candidatePath, imagePath, true);
+                    return new(rule, true);
+                }
             }
-
-            File.Copy(backup, imagePath, overwrite: true);
-            return new EofSlackTrialResult(null, ExpectedHashesMatched: false);
+            return new(null, false);
         }
-        finally
-        {
-            TryDelete(backup);
-        }
+        finally { TryDelete(candidatePath); }
     }
 
     private static void ReportDatValue(
@@ -606,10 +656,18 @@ public sealed partial class SkeletonResurrectionService
         }
 
         IReadOnlyList<EofSlackRule> matchingRules = EofSlackRuleService.FindMatches(ruleSet, systemId, applicationId, dataPreparerId);
+        bool strongTarget = !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) || !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1) ||
+            !string.IsNullOrWhiteSpace(expectedDatTarget?.Md5) || !string.IsNullOrWhiteSpace(expectedDatTarget?.Sha1);
+        if (strongTarget)
+            matchingRules = matchingRules.Concat(EofSlackRuleService.FindFamilyHashTrialFallbacks(ruleSet, systemId, applicationId, dataPreparerId))
+                .GroupBy(r => (r.DeltaSectors, r.BufferSectorCount, r.BufferSectorOffsetStep,
+                    r.TailBlockSize, r.MinimumFileLengthBytes, r.RequireSameFileSource))
+                .Select(g => g.Any(r => r.ApplyMode == EofSlackApplyMode.HashTrial)
+                    ? g.First() with { ApplyMode = EofSlackApplyMode.HashTrial } : g.First()).ToArray();
         if (matchingRules.Count == 0)
             return;
 
-        bool canVerifyExpectedHashes = HasExpectedImageHashes(inspection) || expectedDatTarget is not null;
+        bool canVerifyExpectedHashes = DicTargetVerification.HasExpectedHashes(inspection) || expectedDatTarget is not null;
         if (canVerifyExpectedHashes && matchingRules.Any(candidate => candidate.ApplyMode == EofSlackApplyMode.HashTrial))
         {
             EofSlackTrialResult trial = TryEofSlackRulesAgainstExpectedHashes(
@@ -722,6 +780,8 @@ public sealed partial class SkeletonResurrectionService
                 ? match.Entry
                 : originalEntry;
 
+            if (entry.DataLength < rule.MinimumFileLengthBytes) continue;
+
             if (!TryGetSimpleFinalLogicalSector(entry, out long finalLba, out int eofOffset))
                 continue;
             if (eofOffset <= 0 || eofOffset >= CookedSectorSize)
@@ -730,6 +790,10 @@ public sealed partial class SkeletonResurrectionService
             long sourceLba = finalLba - rule.DeltaSectors;
             if (sourceLba < inspection.BaseLba || sourceLba >= finalLba || finalLba >= inspection.BaseLba + inspection.SectorCount)
                 continue;
+
+            long fileStart = entry.Extents is { Count: 1 } ? entry.Extents[0].ExtentLba : entry.ExtentLba;
+            if (rule.RequireSameFileSource && (entry.Extents is { Count: > 1 } || sourceLba < fileStart)) continue;
+            if (eofOffset % rule.TailBlockSize == 0) continue;
 
             candidates.TryAdd(finalLba, (entry, eofOffset, sourceLba));
         }
@@ -761,10 +825,14 @@ public sealed partial class SkeletonResurrectionService
             SkeletonContentEntry entry = pair.Value.Entry;
             long sourceLba = pair.Value.SourceLba;
             int eofOffset = checked((int)pair.Value.EofOffset);
-            int tailLength = CookedSectorSize - eofOffset;
+            int tailEnd = Math.Min(CookedSectorSize, ((eofOffset + rule.TailBlockSize - 1) / rule.TailBlockSize) * rule.TailBlockSize);
+            int tailLength = tailEnd - eofOffset;
 
             if (inspection.ImageKind == SkeletonImageKind.Cooked2048)
             {
+                // Shifted cached prefixes can include raw XA subheader bytes,
+                // which a cooked image cannot establish.
+                if (rule.BufferSectorOffsetStep != 0) { skippedUnsupported++; continue; }
                 long sourceOffset = checked((sourceLba - inspection.BaseLba) * CookedSectorSize);
                 long targetOffset = checked((finalLba - inspection.BaseLba) * CookedSectorSize);
                 stream.Position = sourceOffset;
@@ -795,7 +863,9 @@ public sealed partial class SkeletonResurrectionService
 
                 int sourceUserOffset = sourceKind == RawSectorPayloadKind.Mode1 ? 16 : 24;
                 int targetUserOffset = targetKind == RawSectorPayloadKind.Mode1 ? 16 : 24;
-                Buffer.BlockCopy(sourceSector, sourceUserOffset + eofOffset, targetSector, targetUserOffset + eofOffset, tailLength);
+                int residueOffset = eofOffset + (rule.BufferSectorCount > 0
+                    ? checked((int)(finalLba % rule.BufferSectorCount) * rule.BufferSectorOffsetStep) : 0);
+                CopyBufferedEofResidue(sourceSector, targetSector, sourceUserOffset, targetUserOffset, eofOffset, residueOffset, tailEnd);
 
                 RebuildErrorFields(
                     targetSector,
@@ -827,6 +897,237 @@ public sealed partial class SkeletonResurrectionService
     }
 
 
+    internal static IReadOnlyList<(string Pattern, IReadOnlyList<ImageBytePatch> Patches)> PreviewEofSlackCandidates(
+        SkeletonInspectionResult inspection, IReadOnlyDictionary<string, SkeletonSourceMatch> matches,
+        string imagePath, CancellationToken token = default)
+    {
+        var result = new List<(string, IReadOnlyList<ImageBytePatch>)> { ("unchanged EOF slack", []) };
+        if (!TryReadPrimaryVolumeDescriptorIdentity(inspection, imagePath, out var system, out var application, out var preparer, token)) return result;
+        var ruleSet = EofSlackRuleService.Load();
+        var matchedRules = EofSlackRuleService.FindMatches(ruleSet, system, application, preparer);
+        bool strongTarget = !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) || !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1);
+        var rules = matchedRules.Concat(strongTarget
+                ? EofSlackRuleService.FindFamilyHashTrialFallbacks(ruleSet, system, application, preparer) : [])
+            .DistinctBy(r => (r.DeltaSectors, r.BufferSectorCount, r.BufferSectorOffsetStep,
+                r.TailBlockSize, r.MinimumFileLengthBytes, r.RequireSameFileSource)).ToArray();
+        if (rules.Length == 0) return result;
+        foreach (var rule in rules)
+        {
+            token.ThrowIfCancellationRequested();
+            var patches = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, token, out var overlay);
+            if (patches.Count > 0) result.Add(($"EOF slack [{rule.Section}] {rule.Name}", patches));
+            if (strongTarget && rule.BufferSectorCount > 0 && rule.BufferSectorOffsetStep == -4 &&
+                (application.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) ||
+                 preparer.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase)))
+            {
+                var recursive = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, token, out _, recursivePrefix: true);
+                if (recursive.Count > 0) result.Add(($"EOF slack [{rule.Section}] {rule.Name} + recursive XA cache prefix", recursive));
+                var generic = PreviewMasteringEofResidueRule(inspection, matches, imagePath, rule, token, out _, recursivePrefix: true, cachedGenericXa: true);
+                if (generic.Count > 0) result.Add(($"EOF slack [{rule.Section}] {rule.Name} + recursive cache with generic XA data subheader", generic));
+                var empty = PreviewEmptyFileCachedSuffix(inspection, matches, imagePath, imagePath, rule, token, overlay);
+                if (empty.Count > 0) result.Add(($"EOF slack [{rule.Section}] {rule.Name} + empty-file cached eight-byte suffix",
+                    patches.Concat(empty).GroupBy(p => p.Offset).Select(g => g.First()).ToArray()));
+            }
+            if (strongTarget && rule.BufferSectorOffsetStep == 0 && rule.TailBlockSize == 2048 &&
+                (application.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) ||
+                 preparer.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase)))
+            {
+                var empty = PreviewEmptyFileCachedSuffix(inspection, matches, imagePath, imagePath, rule, token, overlay);
+                if (empty.Count > 0) result.Add(($"EOF slack [{rule.Section}] {rule.Name} + unshifted empty-file cached eight-byte suffix",
+                    patches.Concat(empty).GroupBy(p => p.Offset).Select(g => g.First()).ToArray()));
+            }
+        }
+        if (strongTarget && inspection.DicNativeZeroXaEofHeaders.Count > 0 &&
+            (application.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase) ||
+             preparer.Contains("EASY CD CREATOR", StringComparison.OrdinalIgnoreCase)))
+        {
+            var scoped = new List<(string Pattern, IReadOnlyList<ImageBytePatch> Patches)>();
+            foreach (var preview in result.Skip(1))
+            {
+                var kept = RetainNativeZeroXaEofSlack(inspection, imagePath, preview.Item2, token);
+                if (kept.Count > 0 && kept.Count < preview.Item2.Count)
+                    scoped.Add((preview.Item1 + " + retain native zero-XA partial tails", kept));
+            }
+            if (scoped.Count > 0) result.InsertRange(1, scoped);
+        }
+        return result;
+    }
+
+    internal static IReadOnlyList<ImageBytePatch> PreviewMasteringEofResidueRule(SkeletonInspectionResult inspection,
+        IReadOnlyDictionary<string, SkeletonSourceMatch> matches, string imagePath, EofSlackRule rule,
+        CancellationToken token, out Dictionary<long, byte[]> overlay, bool recursivePrefix = false, bool cachedGenericXa = false)
+    {
+        overlay = new Dictionary<long, byte[]>();
+        if (recursivePrefix && (inspection.SectorSize != 2352 || rule.BufferSectorOffsetStep != -4 ||
+            rule.BufferSectorCount <= 0 || rule.DeltaSectors <= 0 || rule.DeltaSectors % rule.BufferSectorCount != 0)) return [];
+        var candidates = new SortedDictionary<long, (int Eof, long Source)>();
+        foreach (var original in inspection.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            if (original.IsSpecial || original.DataLength <= 0 || original.ContainsMode2Form2 ||
+                original.RequiresSource && !matches.ContainsKey(original.Path)) continue;
+            var entry = matches.TryGetValue(original.Path, out var match) ? match.Entry : original;
+            if (entry.DataLength < rule.MinimumFileLengthBytes || !TryGetSimpleFinalLogicalSector(entry, out long lba, out int eof) ||
+                eof <= 0 || eof >= 2048 || eof % rule.TailBlockSize == 0) continue;
+            long source = lba - rule.DeltaSectors;
+            long start = entry.Extents is { Count: 1 } ? entry.Extents[0].ExtentLba : entry.ExtentLba;
+            if (source < inspection.BaseLba || source >= lba || lba >= inspection.BaseLba + inspection.SectorCount ||
+                rule.RequireSameFileSource && (entry.Extents is { Count: > 1 } || source < start)) continue;
+            candidates.TryAdd(lba, (eof, source));
+        }
+        var patches = new List<ImageBytePatch>();
+        using var input = File.OpenRead(imagePath);
+        var historyFrames = new Dictionary<long, byte[]>();
+        byte[] Read(long lba)
+        {
+            var bytes = new byte[inspection.SectorSize];
+            input.Position = checked((lba - inspection.BaseLba) * inspection.SectorSize);input.ReadExactly(bytes);return bytes;
+        }
+        foreach (var pair in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            long lba = pair.Key;int eof = pair.Value.Eof;
+            byte[] source = overlay.TryGetValue(pair.Value.Source, out var repaired) ? repaired : Read(pair.Value.Source);
+            byte[] original = Read(lba), target = (byte[])original.Clone();
+            int end = Math.Min(2048, ((eof + rule.TailBlockSize - 1) / rule.TailBlockSize) * rule.TailBlockSize);
+            if (inspection.ImageKind == SkeletonImageKind.Cooked2048)
+            {
+                if (rule.BufferSectorOffsetStep != 0) continue;
+                source.AsSpan(eof, end - eof).CopyTo(target.AsSpan(eof));
+            }
+            else
+            {
+                var sourceKind = GetRawPayloadKind(source);var targetKind = GetRawPayloadKind(target);
+                if (sourceKind is not (RawSectorPayloadKind.Mode1 or RawSectorPayloadKind.Mode2Form1) ||
+                    targetKind is not (RawSectorPayloadKind.Mode1 or RawSectorPayloadKind.Mode2Form1)) continue;
+                int sourceUser = sourceKind == RawSectorPayloadKind.Mode1 ? 16 : 24, targetUser = targetKind == RawSectorPayloadKind.Mode1 ? 16 : 24;
+                int cached = eof + (rule.BufferSectorCount > 0 ? checked((int)(lba % rule.BufferSectorCount) * rule.BufferSectorOffsetStep) : 0);
+                CopyBufferedEofResidue(source, target, sourceUser, targetUser, eof, cached, end);
+                if (recursivePrefix && cachedGenericXa && sourceKind == RawSectorPayloadKind.Mode2Form1)
+                    for (int n = 0; n < end - eof && cached + n < 0; n++)
+                        if (cached + n >= -8) target[targetUser + eof + n] = (byte)((cached + n + 8) % 4 == 2 ? 8 : 0);
+                if (recursivePrefix && cached < -12)
+                {
+                    if (targetKind != RawSectorPayloadKind.Mode2Form1 || sourceKind != RawSectorPayloadKind.Mode2Form1 ||
+                        inspection.DicExactRawSectorOverrides?.ContainsKey(lba) == true ||
+                        inspection.DicExactMainInfoLbas?.Contains(lba) == true ||
+                        DicRebuildDifferenceAssessment.GetFileEndSlackOffset(inspection, lba) != eof) continue;
+                    for (int n = 0; n < end - eof && cached + n < -12; n++)
+                    {
+                        // A cached Mode 2 data field is 2336 bytes wide. Crossing
+                        // its payload boundary exposes an older cache generation.
+                        long historyLba = lba - rule.DeltaSectors - 1;
+                        int historyOffset = 2336 + cached + n, generation = 1;
+                        while (historyOffset >= 2048 && historyLba >= inspection.BaseLba && generation++ <= 32)
+                        {
+                            historyOffset -= 4 * (int)(historyLba % rule.BufferSectorCount);
+                            historyLba -= rule.DeltaSectors;
+                        }
+                        // Before the first available cache generation, retain the
+                        // ordinary initialized-prefix hypothesis. Never read gaps
+                        // or unmatched file bytes to fill missing history.
+                        if (historyOffset is < 0 or >= 2048 || historyLba < inspection.BaseLba) continue;
+                        bool modeled = overlay.TryGetValue(historyLba, out var history);
+                        bool provided = matches.Values.Any(m => !m.Entry.IsSpecial && !m.Entry.ContainsMode2Form2 &&
+                            m.Entry.Extents is not { Count: > 1 } &&
+                            (m.Entry.PhysicalSectorCount <= 0 || m.Entry.PhysicalSectorCount == (m.Entry.DataLength + 2047) / 2048) &&
+                            historyLba >= (m.Entry.Extents is { Count: 1 } ? m.Entry.Extents[0].ExtentLba : m.Entry.ExtentLba) &&
+                            (historyLba - (m.Entry.Extents is { Count: 1 } ? m.Entry.Extents[0].ExtentLba : m.Entry.ExtentLba)) * 2048 + historyOffset < m.Entry.DataLength);
+                        if (!modeled && !provided) continue;
+                        if (history is null && !historyFrames.TryGetValue(historyLba, out history))
+                            historyFrames[historyLba] = history = Read(historyLba);
+                        if (GetRawPayloadKind(history) != RawSectorPayloadKind.Mode2Form1) continue;
+                        target[targetUser + eof + n] = history[24 + historyOffset];
+                    }
+                }
+                RebuildErrorFields(target, targetKind, IsMode2Form2NoEdc(inspection, lba), IsDicLoggedMode2Form1EccError(inspection, lba));
+                ApplyDicFinalSectorRecipes(inspection, lba, target);
+            }
+            overlay[lba] = target;
+            if (!original.AsSpan().SequenceEqual(target)) patches.Add(new((lba - inspection.BaseLba) * inspection.SectorSize, original, target));
+        }
+        return patches;
+    }
+
+    private static IReadOnlyList<ImageBytePatch> PreviewEmptyFileCachedSuffix(SkeletonInspectionResult inspection,
+        IReadOnlyDictionary<string, SkeletonSourceMatch> matches, string sourceImage, string baselineImage,
+        EofSlackRule rule, CancellationToken token, IReadOnlyDictionary<long, byte[]>? sourceOverrides = null)
+    {
+        if (inspection.SectorSize != 2352 || rule.DeltaSectors <= 0 ||
+            rule.BufferSectorOffsetStep != 0 && rule.BufferSectorCount <= 0) return [];
+        using var source = File.OpenRead(sourceImage); using var baseline = File.OpenRead(baselineImage);
+        var patches = new List<ImageBytePatch>();
+        var known = DicLogImportService.ReadFillEvidence(inspection, token);
+        var protectedMetadata = DicLogImportService.ReadFilesystemProtection(inspection, token);
+        foreach (long lba in inspection.Entries.Where(e => !e.IsSpecial && e.DataLength == 0 &&
+                     (e.IsoFileFlags & 2) == 0).Select(e => (long)e.ExtentLba).Distinct())
+        {
+            token.ThrowIfCancellationRequested();
+            if (!DicRebuildDifferenceAssessment.IsIndependentEmptyFileSector(inspection, lba) ||
+                protectedMetadata.Contains(lba) ||
+                inspection.DicExactRawSectorOverrides?.ContainsKey(lba) == true ||
+                inspection.DicExactMainInfoLbas?.Contains(lba) == true ||
+                inspection.DicExactZeroSectorLbas?.Contains(lba) == true ||
+                inspection.DicFill55ExceptHeaderLbas?.Contains(lba) == true ||
+                inspection.NoEdcLbas?.Contains(lba) == true ||
+                inspection.DicBlockIndicatorLbas.Contains(lba) ||
+                inspection.DicUnresolvedEccEdcMismatchLbas?.Contains(lba) == true) continue;
+            long from = lba - rule.DeltaSectors, offset = (lba - inspection.BaseLba) * 2352;
+            int cached = 2040 + (rule.BufferSectorOffsetStep == 0 ? 0 :
+                checked((int)(lba % rule.BufferSectorCount) * rule.BufferSectorOffsetStep));
+            if (from < inspection.BaseLba || cached < 0 || cached + 8 > 2048 || offset + 2352 > baseline.Length) continue;
+            // The eight bytes must be available from restored live file data,
+            // never from an unknown gap or reference-image donor.
+            if (!inspection.Entries.Any(e => !e.IsSpecial && !e.ContainsMode2Form2 && e.Extents is not { Count: > 1 } &&
+                (e.PhysicalSectorCount <= 0 || e.PhysicalSectorCount == (e.DataLength + 2047) / 2048) &&
+                (e.Extents is not { Count: 1 } || !e.Extents[0].ContainsMode2Form2 &&
+                    (e.Extents[0].PhysicalSectorCount <= 0 || e.Extents[0].PhysicalSectorCount == (e.DataLength + 2047) / 2048)) &&
+                (!e.RequiresSource || matches.ContainsKey(e.Path)) &&
+                from >= (e.Extents is { Count: 1 } ? e.Extents[0].ExtentLba : e.ExtentLba) &&
+                (from - (e.Extents is { Count: 1 } ? e.Extents[0].ExtentLba : e.ExtentLba)) * 2048 + cached + 8 <= e.DataLength)) continue;
+            var a = new byte[2352]; var donor = new byte[2352];
+            baseline.Position = offset; baseline.ReadExactly(a);
+            if (sourceOverrides?.TryGetValue(from, out var repaired) == true) donor = repaired;
+            else { source.Position = (from - inspection.BaseLba) * 2352; source.ReadExactly(donor); }
+            if (GetRawPayloadKind(a) != RawSectorPayloadKind.Mode2Form1 ||
+                GetRawPayloadKind(donor) != RawSectorPayloadKind.Mode2Form1 || a.AsSpan(24, 2048).ContainsAnyExcept((byte)0)) continue;
+            var canonical = (byte[])a.Clone();
+            RebuildForm1ProtectionFields(canonical, inspection.DicMode2Form1QFaultLbas?.Contains(lba) == true);
+            ApplyDicFinalSectorRecipes(inspection, lba, canonical);
+            if (!canonical.AsSpan().SequenceEqual(a)) continue;
+            var b = (byte[])a.Clone(); donor.AsSpan(24 + cached, 8).CopyTo(b.AsSpan(24 + 2040));
+            if (known.TryGetValue(lba, out var capture) && Enumerable.Range(2040, 8).Any(n =>
+                n < capture.Known.Length && capture.Known[n] && (n >= capture.Data.Length || capture.Data[n] != b[24 + n]))) continue;
+            RebuildForm1ProtectionFields(b, inspection.DicMode2Form1QFaultLbas?.Contains(lba) == true);
+            ApplyDicFinalSectorRecipes(inspection, lba, b);
+            if (!a.AsSpan().SequenceEqual(b)) patches.Add(new(offset, a, b));
+        }
+        return patches;
+    }
+
+    internal static void CopyBufferedEofResidue(ReadOnlySpan<byte> source, Span<byte> target,
+        int sourceUserOffset, int targetUserOffset, int eofOffset, int residueOffset, int tailEndOffset = CookedSectorSize)
+    {
+        if (tailEndOffset < eofOffset || tailEndOffset > CookedSectorSize) throw new ArgumentOutOfRangeException(nameof(tailEndOffset));
+        int tailLength = tailEndOffset - eofOffset;
+        if (residueOffset < 0)
+        {
+            // Initialized buffer workspace precedes cached user data. In an XA
+            // sector its last eight bytes are the duplicated subheader; the
+            // remaining prefix is zero, rather than previous-sector disc bytes.
+            int prefix = Math.Min(-residueOffset, tailLength);
+            target.Slice(targetUserOffset + eofOffset, prefix).Clear();
+            if (sourceUserOffset == 24)
+                for (int n = 0; n < prefix; n++)
+                    if (residueOffset + n is >= -8 and < 0)
+                        target[targetUserOffset + eofOffset + n] = source[24 + residueOffset + n];
+            if (prefix < tailLength)
+                source.Slice(sourceUserOffset, tailLength - prefix).CopyTo(target[(targetUserOffset + eofOffset + prefix)..]);
+        }
+        else
+            source.Slice(sourceUserOffset + residueOffset, tailLength).CopyTo(target[(targetUserOffset + eofOffset)..]);
+    }
+
     private static bool TryGetSimpleFinalLogicalSector(
         SkeletonContentEntry entry,
         out long finalLba,
@@ -849,8 +1150,8 @@ public sealed partial class SkeletonResurrectionService
         if (extents.Count == 0)
             return false;
 
-        // The oracle signatures were discovered on ordinary 2048-byte logical file
-        // extents. Do not infer through XA/Form2 or interleaved/expanded physical maps.
+        // Apply these rules only to ordinary 2048-byte logical extents. Exclude XA/Form 2 and interleaved or
+        // expanded maps.
         foreach (SkeletonExtentSegment extent in extents)
         {
             if (extent.ContainsMode2Form2 || extent.DataLength <= 0)
@@ -868,7 +1169,7 @@ public sealed partial class SkeletonResurrectionService
         return true;
     }
 
-    private static bool TryReadPrimaryVolumeDescriptorIdentity(
+    internal static bool TryReadPrimaryVolumeDescriptorIdentity(
         SkeletonInspectionResult inspection,
         string imagePath,
         out string systemId,
@@ -879,7 +1180,7 @@ public sealed partial class SkeletonResurrectionService
         systemId = string.Empty;
         applicationId = string.Empty;
         dataPreparerId = string.Empty;
-        long index = 16L - inspection.BaseLba;
+        long index = inspection.SourceKind == SkeletonSourceKind.DiscImageCreator ? 16L : 16L - inspection.BaseLba;
         if (index < 0 || index >= inspection.SectorCount)
             return false;
 
@@ -1530,7 +1831,7 @@ public sealed partial class SkeletonResurrectionService
         // compared only against the canonical coverage it intersects.  Once A==B and
         // A==C over a range, B-vs-C is redundant by transitivity; the old pairwise
         // validator nevertheless reread those same bytes again.  This is the dominant
-        // cost on heavily overlapping discs such as Rebellion.
+        // cost when many files share extents.
         var coverage = new List<ValidatedPayloadCoverage>();
 
         foreach (RawSequentialPlan plan in plans)
@@ -1855,8 +2156,21 @@ public sealed partial class SkeletonResurrectionService
 
         int userOffset = kind == RawSectorPayloadKind.Mode1 ? 16 : 24;
         int normalRead = (int)Math.Min((long)CookedSectorSize, plan.SourceLength - plan.Consumed);
+        bool generatedGapFill55 = plan.Entry.SpecialKind == SkeletonSpecialKind.Gap &&
+            !plan.UsePhysicalPayloadMap && normalRead == CookedSectorSize &&
+            !string.IsNullOrWhiteSpace(plan.Entry.Sha1) &&
+            string.Equals(plan.Entry.Sha1, plan.Match.Sha1, StringComparison.OrdinalIgnoreCase) &&
+            IsRedumperGeneratedFill55SkeletonSector(sector);
         ReadSourceExactlyForPlan(plan, sector.Slice(userOffset, normalRead), lba, cancellationToken);
         plan.Consumed += normalRead;
+        if (generatedGapFill55 && IsFilledWith(sector.Slice(userOffset, CookedSectorSize), 0x55))
+        {
+            // A mixed GAP need not match the all-zero/0x55 generator as a whole.
+            // Its matched manifest payload plus the native reserved/XA marker
+            // still proves this individual Redumper replacement sector.
+            sector.Slice(16, RawSectorSize - 16).Fill(0x55);
+            return RawSectorPayloadKind.Unsupported;
+        }
         return kind;
     }
 
@@ -2028,7 +2342,7 @@ public sealed partial class SkeletonResurrectionService
         return Path.Combine(directory, $"{stem}_resurrected{extension}");
     }
 
-    private static int CountMissingRequired(
+    internal static int CountMissingRequired(
         SkeletonInspectionResult inspection,
         IReadOnlyDictionary<string, SkeletonSourceMatch> matches)
     {
@@ -2085,6 +2399,12 @@ private static bool IsMode2Form2NoEdc(SkeletonInspectionResult inspection, long 
             return;
         }
 
+        if (inspection.DicVerifiedLoggedRawSectors?.TryGetValue(lba, out var verifiedFault) == true && verifiedFault.Length == RawSectorSize)
+        {
+            verifiedFault.AsSpan().CopyTo(sector);
+            return;
+        }
+
         if (inspection.DicExactZeroSectorLbas?.Contains(lba) == true)
         {
             // mainError can explicitly say "All zero sector. Skip descrambling".
@@ -2100,6 +2420,13 @@ private static bool IsMode2Form2NoEdc(SkeletonInspectionResult inspection, long 
             // replaced with 0x55 except for the 16-byte sync/header. This is a final
             // image recipe, not an ECC regeneration rule, so apply it last.
             sector.Slice(16, RawSectorSize - 16).Fill(0x55);
+            return;
+        }
+
+        if (sector[15] == 1 && inspection.DicMode1ReservedOverrides.TryGetValue(lba, out var reserved) && reserved.Length == 8)
+        {
+            // Explicit logged fields outrank an inferred canonical/all-55 recipe.
+            ApplyMode1ReservedBytes(sector, reserved);
             return;
         }
 

@@ -272,7 +272,8 @@ public sealed partial class SkeletonResurrectionService
 
                     DirectoryRecord continuation = ParseDirectoryRecord(data, offset);
                     offset += data[offset];
-                    if (!continuation.Identifier.AsSpan().SequenceEqual(logicalIdentifier) || (continuation.Flags & 0x02) != 0)
+                    if (!continuation.Identifier.AsSpan().SequenceEqual(logicalIdentifier) || (continuation.Flags & 0x02) != 0 ||
+                        (continuation.Flags & 0x04) != (record.Flags & 0x04))
                         throw new InvalidOperationException($"ISO9660 multi-extent continuation does not match {path}.");
 
                     AddAreaStart(areaStarts, continuation.Lba);
@@ -284,7 +285,7 @@ public sealed partial class SkeletonResurrectionService
                 if (logicalLength > uint.MaxValue)
                     throw new InvalidOperationException($"ISO9660 logical file is too large for the current SkeleTool entry model: {path}");
 
-                files.Add(new IsoFileExtent(path, record.Lba, checked((uint)logicalLength), logicalExtents));
+                files.Add(new IsoFileExtent(path, record.Lba, checked((uint)logicalLength), logicalExtents, record.Flags));
             }
         }
     }

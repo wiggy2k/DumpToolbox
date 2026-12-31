@@ -255,7 +255,7 @@ public partial class MainWindow
                 return;
             }
 
-            bool hasExpectedHashes = HasDicExpectedHashes(inspection);
+            bool hasExpectedHashes = DicTargetVerification.HasExpectedHashes(inspection);
             var options = hasExpectedHashes
                 ? new HashCalculationOptions(
                     Crc32: !string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32),
@@ -316,37 +316,20 @@ public partial class MainWindow
         SkeletonInspectionResult inspection,
         HashCalculationResult hashes)
     {
-        bool allMatch = true;
-        allMatch &= LogDicExpectedHash(prefix, "CRC32", inspection.ExpectedImageCrc32, hashes);
-        allMatch &= LogDicExpectedHash(prefix, "MD5", inspection.ExpectedImageMd5, hashes);
-        allMatch &= LogDicExpectedHash(prefix, "SHA-1", inspection.ExpectedImageSha1, hashes);
-        return allMatch;
-    }
-
-    private bool LogDicExpectedHash(
-        string prefix,
-        string algorithm,
-        string? expected,
-        HashCalculationResult hashes)
-    {
-        if (string.IsNullOrWhiteSpace(expected))
-            return true;
-        if (!hashes.Hashes.TryGetValue(algorithm, out string? actual))
+        bool sizeMatches = DicTargetVerification.MatchesSize(inspection, hashes);
+        if (!sizeMatches) AppendDicLog($"{prefix}: Image size differs from the logged sector count and sector size.");
+        bool hashesMatch = DicTargetVerification.MatchesHashes(inspection, hashes, (algorithm, expected, actual, match) =>
         {
-            AppendDicLog($"{prefix}: {algorithm} could not be calculated; expected {expected}.");
-            return false;
-        }
-
-        bool match = actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
-        string displayAlgorithm = algorithm == "SHA-1" ? "SHA1" : algorithm;
-        AppendDicLog($"{prefix}: {displayAlgorithm} {(match ? "MATCH" : "DIFFERS")} — expected {expected}, actual {actual}.");
-        return match;
+            if (actual is null)
+                AppendDicLog($"{prefix}: {algorithm} could not be calculated; expected {expected}.");
+            else
+            {
+                string displayAlgorithm = algorithm == "SHA-1" ? "SHA1" : algorithm;
+                AppendDicLog($"{prefix}: {displayAlgorithm} {(match ? "MATCH" : "DIFFERS")} — expected {expected}, actual {actual}.");
+            }
+        });
+        return sizeMatches && hashesMatch;
     }
-
-    private static bool HasDicExpectedHashes(SkeletonInspectionResult inspection)
-        => !string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32) ||
-           !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) ||
-           !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1);
 
     private static void TryDeleteDicJolietPaddingCandidate(string path)
     {

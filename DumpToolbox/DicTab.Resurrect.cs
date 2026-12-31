@@ -18,17 +18,24 @@ public partial class MainWindow
 
         SkeletonInspectionResult inspection = _dicInspection;
         bool rebuildCompleted = false;
+        string? ambiguityCandidatePath = null;
         try
         {
             int donorRequirementCount = inspection.DonorRequirements?.Count(requirement => requirement.BlocksResurrection) ?? 0;
             if (donorRequirementCount > 0 && !_dicDonorRequirementsSatisfied)
             {
-                await ShowMessageAsync(
-                    "DumpToolbox — DIC — donor required",
-                    $"Resurrection cannot continue because {donorRequirementCount:N0} on-disc ISO 9660 byte region(s) are still unavailable from ordinary extracted files. " +
-                    "Scan an exact same-disc ISO/BIN donor first; only those unavailable regions will be restored from it.");
-                AppendDicLog($"ERROR: Resurrect blocked: {donorRequirementCount:N0} ISO 9660 payload region(s) require an exact same-disc ISO/BIN donor.");
-                return;
+                if (DicDuplicateRecordSourceRecoveryService.CanAttempt(inspection, _dicMatches, DicSourceFolderBox.Text?.Trim() ?? ""))
+                    AppendDicLog("DIC DUPLICATE RECORDS: Complete ordinary-file candidates are available. The rebuild will be accepted only if its size and every supplied target hash match.");
+                else
+                {
+                    await ShowMessageAsync(
+                        "DumpToolbox — DIC — additional source evidence required",
+                        inspection.DonorRequirements!.Where(d => d.BlocksResurrection).All(d => d.Reason == "duplicate non-associated ISO pathname")
+                            ? "A complete, bounded set of ordinary-file candidates could not be prepared for the duplicate ISO records. Supply all file versions and CRC32 plus MD5 or SHA-1 target evidence, or scan an exact same-disc ISO/BIN donor."
+                            : $"Resurrection cannot continue because {donorRequirementCount:N0} on-disc ISO 9660 byte region(s) are still unavailable from ordinary extracted files. Scan an exact same-disc ISO/BIN donor first; only those unavailable regions will be restored from it.");
+                    AppendDicLog($"ERROR: Resurrect blocked: {donorRequirementCount:N0} ISO 9660 payload region(s) still need source evidence.");
+                    return;
+                }
             }
 
             string output = DicOutputBox.Text?.Trim() ?? string.Empty;
@@ -43,9 +50,30 @@ public partial class MainWindow
             _dicCts = new CancellationTokenSource();
             SetDicRunning(true);
 
+            DicAmbiguousSourceRecoveryResult? ambiguityRecovery = null;
+            // The service also checks metadata-only ambiguities (such as Windows-
+            // trimmed trailing dots), even when every payload is already matched.
+            if (Directory.Exists(DicSourceFolderBox.Text?.Trim()))
+            {
+                var ambiguityProgress = new Progress<string>(message =>
+                {
+                    AppendDicLog(message);
+                    DicProgressText.Text = message;
+                    SetWindowStatus("DIC — resolving ambiguous source files");
+                });
+                ambiguityRecovery = await new DicAmbiguousSourceRecoveryService().TryRecoverAsync(
+                    inspection, _dicMatches, DicSourceFolderBox.Text!.Trim(),
+                    DicForceMatchedJolietNamesCheckBox.IsChecked == true, ambiguityProgress, _dicCts.Token);
+                if (ambiguityRecovery is not null)
+                {
+                    ambiguityCandidatePath = ambiguityRecovery.VerifiedImagePath;
+                    foreach (var pair in ambiguityRecovery.Matches) _dicMatches[pair.Key] = pair.Value;
+                }
+            }
+
             // Reapply supplementary/Joliet metadata from all persisted/current Joliet
             // source matches before the payload pass.
-            DicJolietNameUpdateResult jolietUpdate = await _dicLogImportService.ApplyMatchedJolietNamesAsync(
+            DicJolietNameUpdateResult jolietUpdate = ambiguityRecovery?.JolietUpdate ?? await _dicLogImportService.ApplyMatchedJolietNamesAsync(
                 inspection,
                 _dicMatches,
                 DicSourceFolderBox.Text?.Trim() ?? string.Empty,
@@ -78,7 +106,19 @@ public partial class MainWindow
                 .Where(pair => !_dicAppliedEntries.Contains(pair.Key))
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
             string[] newlyApplied = activeMatches.Keys.ToArray();
-            SkeletonResurrectionResult result = await _skeletonService.ResurrectAsync(
+            SkeletonResurrectionResult result;
+            if (ambiguityRecovery is not null)
+            {
+                string destination = Path.GetFullPath(output);
+                if (destination.Equals(Path.GetFullPath(inspection.SkeletonPath), StringComparison.OrdinalIgnoreCase) ||
+                    destination.Equals(Path.GetFullPath(inspection.EffectiveSkeletonPath), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Choose an output filename different from the working skeleton.");
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                _dicCts.Token.ThrowIfCancellationRequested();
+                File.Move(ambiguityRecovery.VerifiedImagePath, destination, true);
+                result = new(destination, activeMatches.Count, 0, new FileInfo(destination).Length);
+            }
+            else result = await _skeletonService.ResurrectAsync(
                 inspection,
                 activeMatches,
                 output,
@@ -118,9 +158,8 @@ public partial class MainWindow
             AppendDicLog($"Cumulative working BIN: {result.OutputPath} ({result.OutputBytes:N0} bytes). {_dicAppliedEntries.Count:N0} file payload(s) are now permanently carried forward by that image.");
 
             bool? rebuiltHashesMatch = null;
-            if (!string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32) ||
-                !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) ||
-                !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1))
+            HashCalculationResult? rebuiltImageHashes = null;
+            if (DicTargetVerification.HasExpectedHashes(inspection))
             {
                 AppendDicLog(result.MissingEntries == 0
                     ? "DIC VERIFY: rebuild completed with all required payloads present; calculating the original whole-image hashes."
@@ -133,6 +172,7 @@ public partial class MainWindow
                     result.OutputPath,
                     verifyOptions,
                     cancellationToken: _dicCts.Token);
+                rebuiltImageHashes = imageHashes;
 
                 bool allHashesMatch = LogDicExpectedHashComparison("DIC VERIFY", inspection, imageHashes);
                 rebuiltHashesMatch = allHashesMatch;
@@ -152,19 +192,39 @@ public partial class MainWindow
                 }
             }
 
-            rebuiltHashesMatch = await TryTestDicJolietOrderingCandidatesAsync(
-                inspection,
-                result,
-                jolietUpdate,
-                DicForceMatchedJolietNamesCheckBox.IsChecked == true,
-                rebuiltHashesMatch,
-                _dicCts.Token);
+            var c2Sectors = DicPlextorC2RecoveryService.FindAffectedSectors(inspection);
+            string? missingC2 = DicPlextorC2RecoveryService.GetMissingBitmapPath(inspection);
+            if (missingC2 is not null)
+            {
+                string message = DicPlextorC2RecoveryService.MissingBitmapMessage(missingC2);
+                AppendDicLog("ERROR: " + message);
+                await ShowMessageAsync("DIC — Missing C2 file", message);
+            }
+            if (c2Sectors.Count > 0 && missingC2 is null && result.MissingEntries == 0 &&
+                await ShowConfirmationAsync("DIC — Logged sector error",
+                    "Create both versions: one with the logged error and one corrected?\n\n" +
+                    "The error version must match all target hashes.",
+                    "Create both"))
+            {
+                var c2Hashes = await new DicPlextorC2RecoveryService().TryCreateVersionsAsync(
+                    inspection, result.OutputPath, new Progress<string>(AppendDicLog), _dicCts.Token,
+                    _dicState?.LastDonorImagePath);
+                if (c2Hashes is not null)
+                {
+                    rebuiltImageHashes = c2Hashes;
+                    rebuiltHashesMatch = LogDicExpectedHashComparison("DIC C2 VERIFY", inspection, c2Hashes);
+                }
+            }
 
-            rebuiltHashesMatch = await TryTestDicCeQuadratFooterCandidatesAsync(
-                inspection,
-                result,
-                rebuiltHashesMatch,
-                _dicCts.Token);
+            if (rebuiltImageHashes is not null && rebuiltHashesMatch == false)
+                rebuiltHashesMatch = await new DicRebuildRecoveryService().TryRecoverAsync(
+                    inspection, result, _dicMatches, DicSourceFolderBox.Text?.Trim() ?? string.Empty,
+                    jolietUpdate, DicForceMatchedJolietNamesCheckBox.IsChecked == true, rebuiltImageHashes,
+                    new Progress<string>(AppendDicLog),
+                    new Progress<DicDonorProgress>(p => { DicProgressBar.Value = p.Fraction * 100; DicProgressText.Text = p.Message; }),
+                    _dicState?.LastDonorImagePath, _dicCts.Token,
+                    companionStampPaths: string.IsNullOrWhiteSpace(DicCompanionStampBox.Text)
+                        ? null : new[] { DicCompanionStampBox.Text.Trim() });
 
             await TryTestDicDonorJolietPaddingAsync(
                 inspection,
@@ -192,6 +252,7 @@ public partial class MainWindow
         }
         finally
         {
+            if (ambiguityCandidatePath is not null) TryDeleteDicJolietPaddingCandidate(ambiguityCandidatePath);
             _dicCts?.Dispose();
             _dicCts = null;
             SetDicRunning(false);

@@ -7,7 +7,9 @@ public enum DicCeQuadratFooterLayout
     ExactDonorEndOfVolumeSectors,
     TextAtFinalVolumeSector,
     TextAtPenultimateWithBasicBinaryFinal,
-    TextAtPenultimateWithExtendedBinaryFinal
+    TextAtPenultimateWithExtendedBinaryFinal,
+    TextAtPenultimateWithExtendedD454BinaryFinal,
+    TextAtPenultimateWithExtended3C38BinaryFinal
 }
 
 public sealed record DicCeQuadratFooterAttempt(
@@ -23,13 +25,43 @@ public sealed record DicCeQuadratFooterRecoveryResult(
     IReadOnlyList<DicCeQuadratFooterAttempt> Attempts,
     IReadOnlyList<string> Warnings);
 
+public sealed record DicCeQuadratFooterPreview(DicCeQuadratFooterLayout? Layout, string Description, IReadOnlyList<ImageBytePatch> Patches);
+public sealed record DicCeQuadratFooterPreviews(bool Eligible, IReadOnlyList<DicCeQuadratFooterPreview> Candidates, IReadOnlyList<string> Warnings);
 public sealed partial class DicDonorImageService
 {
     public async Task<DicCeQuadratFooterRecoveryResult> TryRecoverCeQuadratFooterAsync(
-        SkeletonInspectionResult inspection,
-        string rebuiltImagePath,
-        string? donorImagePath = null,
-        IProgress<DicDonorProgress>? progress = null,
+        SkeletonInspectionResult inspection, string rebuiltImagePath, string? donorImagePath = null,
+        IProgress<DicDonorProgress>? progress = null, CancellationToken cancellationToken = default)
+    {
+        var previews = await PreviewCeQuadratFooterLayoutsAsync(inspection, rebuiltImagePath, donorImagePath, cancellationToken);
+        var attempts = new List<DicCeQuadratFooterAttempt>();
+        string candidatePath = rebuiltImagePath + $".{Guid.NewGuid():N}.cequadrat-footer-candidate";
+        try
+        {
+            foreach (var preview in previews.Candidates.Where(p => p.Layout is not null))
+            {
+                var update = new DicJolietNameUpdateResult(true, 0, 0, 0, "footer candidate", Array.Empty<string>());
+                await new DicLogImportService().MaterializeJolietPreviewAsync(rebuiltImagePath, candidatePath,
+                    new(update, preview.Patches), progress, cancellationToken);
+                var hashes = await new HashCalculationService().CalculateAsync(candidatePath,
+                    new HashCalculationOptions(Crc32: !string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32),
+                        Md5: !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5), Sha1: !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1)),
+                    cancellationToken: cancellationToken);
+                bool match = hashes.FileLength == checked(inspection.SectorCount * inspection.SectorSize) &&
+                    DicTargetVerification.MatchesHashes(inspection, hashes);
+                attempts.Add(new(preview.Layout!.Value, preview.Description, hashes, match));
+                if (!match) continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(candidatePath, rebuiltImagePath, true);
+                return new(true, true, preview.Layout, attempts, previews.Warnings);
+            }
+            return new(previews.Eligible, false, null, attempts, previews.Warnings);
+        }
+        finally { TryDeleteCandidate(candidatePath); }
+    }
+
+    public async Task<DicCeQuadratFooterPreviews> PreviewCeQuadratFooterLayoutsAsync(
+        SkeletonInspectionResult inspection, string rebuiltImagePath, string? donorImagePath = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(inspection);
@@ -38,12 +70,12 @@ public sealed partial class DicDonorImageService
             throw new FileNotFoundException("The rebuilt image was not found.", rebuiltPath);
 
         var warnings = new List<string>();
-        var attempts = new List<DicCeQuadratFooterAttempt>();
+        var previews = new List<DicCeQuadratFooterPreview> { new(null, "keep existing footer / no footer", Array.Empty<ImageBytePatch>()) };
         if (string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) &&
             string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1))
         {
             warnings.Add("CeQuadrat footer variants were not tested because no target MD5 or SHA1 is available to verify a unique byte-exact result.");
-            return new DicCeQuadratFooterRecoveryResult(false, false, null, attempts, warnings);
+            return new DicCeQuadratFooterPreviews(false, previews, warnings);
         }
 
         int sectorSize;
@@ -57,15 +89,17 @@ public sealed partial class DicDonorImageService
         await using (DonorImageReader image = await DonorImageReader.OpenAsync(rebuiltPath, cancellationToken).ConfigureAwait(false))
         {
             DonorFilesystem filesystem = await ParseFilesystemAsync(image, cancellationToken).ConfigureAwait(false);
-            if (filesystem.Pvd is null || !filesystem.HasJoliet || !IsCeQuadratOrWinOnCd(filesystem.Pvd))
-                return new DicCeQuadratFooterRecoveryResult(false, false, null, attempts, warnings);
+            // The formatter footer belongs to the volume, independently of
+            // whether the writer also emitted a supplementary Joliet tree.
+            if (filesystem.Pvd is null || !IsCeQuadratOrWinOnCd(filesystem.Pvd))
+                return new DicCeQuadratFooterPreviews(false, previews, warnings);
             rebuiltPvd = filesystem.Pvd;
 
             uint volumeSectors = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(filesystem.Pvd.AsSpan(80, 4));
             if (volumeSectors < 2 || volumeSectors > image.SectorCount)
             {
                 warnings.Add("CeQuadrat footer variants were not tested because the PVD volume size does not identify two valid end-of-volume sectors.");
-                return new DicCeQuadratFooterRecoveryResult(false, false, null, attempts, warnings);
+                return new DicCeQuadratFooterPreviews(false, previews, warnings);
             }
 
             penultimateLba = volumeSectors - 2L;
@@ -77,7 +111,7 @@ public sealed partial class DicDonorImageService
             finalConflict = GetCeQuadratSectorConflict(inspection, filesystem, finalLba, originalFinal);
         }
 
-        string candidatePath = rebuiltPath + $".{Guid.NewGuid():N}.cequadrat-footer-candidate";
+
         var candidates = new List<(DicCeQuadratFooterLayout Layout, string Description, byte[] Penultimate, byte[] Final)>();
         bool AddCandidate(DicCeQuadratFooterLayout layout, string description, byte[] penultimate, byte[] final)
         {
@@ -108,7 +142,6 @@ public sealed partial class DicDonorImageService
                     ? 0
                     : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(donorFilesystem.Pvd.AsSpan(80, 4));
                 bool donorFooterReadable = donorFilesystem.Pvd is not null &&
-                                           donorFilesystem.HasJoliet &&
                                            IsCeQuadratOrWinOnCd(donorFilesystem.Pvd) &&
                                            donorVolumeSectors >= 2 &&
                                            donorVolumeSectors <= donor.SectorCount;
@@ -153,7 +186,7 @@ public sealed partial class DicDonorImageService
                 }
                 else
                 {
-                    warnings.Add("The selected donor was checked for CeQuadrat footer sectors, but it does not contain a readable CeQuadrat/WinOnCD Joliet volume footer location.");
+                    warnings.Add("The selected donor was checked for CeQuadrat footer sectors, but it does not contain a readable CeQuadrat/WinOnCD volume footer location.");
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -166,7 +199,9 @@ public sealed partial class DicDonorImageService
         {
             DicCeQuadratFooterLayout.TextAtFinalVolumeSector,
             DicCeQuadratFooterLayout.TextAtPenultimateWithBasicBinaryFinal,
-            DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal,
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedD454BinaryFinal,
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtended3C38BinaryFinal
         };
         foreach (DicCeQuadratFooterLayout layout in deterministicLayouts)
         {
@@ -178,64 +213,30 @@ public sealed partial class DicDonorImageService
             AddCandidate(layout, DescribeCeQuadratFooterLayout(layout), penultimate, final);
         }
         if (candidates.Count == 0)
-            return new DicCeQuadratFooterRecoveryResult(false, false, null, attempts, warnings);
-        var options = new HashCalculationOptions(
-            Crc32: !string.IsNullOrWhiteSpace(inspection.ExpectedImageCrc32),
-            Md5: !string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5),
-            Sha1: !string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1));
-
-        try
+            return new DicCeQuadratFooterPreviews(false, previews, warnings);
+        using var stream = File.OpenRead(rebuiltPath);
+        foreach (var candidate in candidates)
         {
-            await CopyCandidateAsync(
-                rebuiltPath,
-                candidatePath,
-                progress,
-                cancellationToken,
-                "Creating temporary CeQuadrat footer candidate").ConfigureAwait(false);
-
-            byte[] candidatePenultimate = originalPenultimate;
-            byte[] candidateFinal = originalFinal;
-            foreach ((DicCeQuadratFooterLayout layout, string description, byte[] penultimate, byte[] final) in candidates)
+            var patches = new List<ImageBytePatch>();
+            foreach (var pair in new[] { (Lba: penultimateLba, Payload: candidate.Penultimate), (Lba: finalLba, Payload: candidate.Final) })
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await ApplyCeQuadratFooterPayloadsAsync(
-                    inspection,
-                    candidatePath,
-                    sectorSize,
-                    penultimateLba,
-                    penultimate.AsSpan().SequenceEqual(candidatePenultimate) ? null : penultimate,
-                    finalLba,
-                    final.AsSpan().SequenceEqual(candidateFinal) ? null : final,
-                    progress,
-                    cancellationToken).ConfigureAwait(false);
-                candidatePenultimate = penultimate;
-                candidateFinal = final;
-
-                var hashProgress = new Progress<HashCalculationProgress>(hash =>
-                    progress?.Report(new DicDonorProgress(hash.BytesRead, hash.TotalBytes, $"Hashing CeQuadrat candidate: {description}")));
-                HashCalculationResult hashes = await new HashCalculationService().CalculateAsync(
-                    candidatePath,
-                    options,
-                    hashProgress,
-                    cancellationToken).ConfigureAwait(false);
-                bool matches = MatchesExpectedHashes(inspection, hashes);
-                attempts.Add(new DicCeQuadratFooterAttempt(layout, description, hashes, matches));
-                if (!matches)
-                    continue;
-
-                cancellationToken.ThrowIfCancellationRequested();
-                File.Move(candidatePath, rebuiltPath, true);
-                return new DicCeQuadratFooterRecoveryResult(true, true, layout, attempts, warnings);
+                long offset = checked(pair.Lba * sectorSize);
+                stream.Position = offset;
+                byte[] original = new byte[sectorSize]; stream.ReadExactly(original);
+                byte[] replacement = (byte[])original.Clone();
+                int payloadOffset = sectorSize == CookedSectorSize ? 0 : (replacement[15] & 3) == 1 ? 16 :
+                    (replacement[15] & 3) == 2 && (replacement[18] & 0x20) == 0 ? 24 :
+                    throw new InvalidOperationException("CeQuadrat footer is not a Form-1 sector.");
+                pair.Payload.CopyTo(replacement, payloadOffset);
+                if (sectorSize == RawSectorSize)
+                    SkeletonResurrectionService.RebuildForm1ProtectionFields(replacement, inspection.DicMode2Form1QFaultLbas?.Contains(pair.Lba) == true);
+                if (!original.AsSpan().SequenceEqual(replacement)) patches.Add(new(offset, original, replacement));
             }
-
-            return new DicCeQuadratFooterRecoveryResult(true, false, null, attempts, warnings);
+            previews.Add(new(candidate.Layout, candidate.Description, patches));
         }
-        finally
-        {
-            TryDeleteCandidate(candidatePath);
-        }
+        return new(candidates.Count > 0, previews, warnings);
     }
-
     internal static (byte[] Penultimate, byte[] Final) BuildCeQuadratFooterLayout(
         DicCeQuadratFooterLayout layout,
         long penultimateLba,
@@ -252,6 +253,12 @@ public sealed partial class DicDonorImageService
             DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal =>
                 (CeQuadratFooterCodec.BuildTextPayload(penultimateLba),
                     CeQuadratFooterCodec.BuildBinaryPayload(finalLba, CeQuadratBinaryFooterVariant.Extended)),
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedD454BinaryFinal =>
+                (CeQuadratFooterCodec.BuildTextPayload(penultimateLba),
+                    CeQuadratFooterCodec.BuildBinaryPayload(finalLba, CeQuadratBinaryFooterVariant.ExtendedD454)),
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtended3C38BinaryFinal =>
+                (CeQuadratFooterCodec.BuildTextPayload(penultimateLba),
+                    CeQuadratFooterCodec.BuildBinaryPayload(finalLba, CeQuadratBinaryFooterVariant.Extended3C38)),
             _ => throw new ArgumentOutOfRangeException(nameof(layout))
         };
 
@@ -262,6 +269,8 @@ public sealed partial class DicDonorImageService
             DicCeQuadratFooterLayout.TextAtFinalVolumeSector => "text block at VSS-1",
             DicCeQuadratFooterLayout.TextAtPenultimateWithBasicBinaryFinal => "text at VSS-2 plus basic binary at VSS-1",
             DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal => "text at VSS-2 plus extended binary at VSS-1",
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedD454BinaryFinal => "text at VSS-2 plus extended D454/436E96 binary at VSS-1",
+            DicCeQuadratFooterLayout.TextAtPenultimateWithExtended3C38BinaryFinal => "text at VSS-2 plus extended 3C38/4371D6 binary at VSS-1",
             _ => layout.ToString()
         };
 
@@ -277,9 +286,14 @@ public sealed partial class DicDonorImageService
         if (!CeQuadratFooterCodec.IsExactTextPayload(penultimate, penultimateLba) ||
             !CeQuadratFooterCodec.TryClassifyExactBinaryPayload(final, finalLba, out CeQuadratBinaryFooterVariant variant))
             return null;
-        return variant == CeQuadratBinaryFooterVariant.Basic
-            ? DicCeQuadratFooterLayout.TextAtPenultimateWithBasicBinaryFinal
-            : DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal;
+        return variant switch
+        {
+            CeQuadratBinaryFooterVariant.Basic => DicCeQuadratFooterLayout.TextAtPenultimateWithBasicBinaryFinal,
+            CeQuadratBinaryFooterVariant.Extended => DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedBinaryFinal,
+            CeQuadratBinaryFooterVariant.ExtendedD454 => DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedD454BinaryFinal,
+            CeQuadratBinaryFooterVariant.Extended3C38 => DicCeQuadratFooterLayout.TextAtPenultimateWithExtended3C38BinaryFinal,
+            _ => null
+        };
     }
 
     private static bool IsCeQuadratOrWinOnCd(byte[] pvd)
@@ -329,68 +343,5 @@ public sealed partial class DicDonorImageService
         if (currentPayload.Any(value => value != 0))
             return "already contains non-zero payload bytes";
         return null;
-    }
-
-    private static async Task ApplyCeQuadratFooterPayloadsAsync(
-        SkeletonInspectionResult inspection,
-        string candidatePath,
-        int sectorSize,
-        long penultimateLba,
-        byte[]? penultimatePayload,
-        long finalLba,
-        byte[]? finalPayload,
-        IProgress<DicDonorProgress>? progress,
-        CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(
-            candidatePath,
-            FileMode.Open,
-            FileAccess.ReadWrite,
-            FileShare.None,
-            64 * 1024,
-            FileOptions.Asynchronous | FileOptions.RandomAccess);
-        (long Lba, byte[] Payload)[] patches = new[]
-            {
-                (Lba: penultimateLba, Payload: penultimatePayload),
-                (Lba: finalLba, Payload: finalPayload)
-            }
-            .Where(patch => patch.Payload is not null)
-            .Select(patch => (patch.Lba, patch.Payload!))
-            .ToArray();
-        for (int index = 0; index < patches.Length; index++)
-        {
-            (long lba, byte[] payload) = patches[index];
-            byte[] sector = new byte[sectorSize];
-            stream.Position = checked(lba * sectorSize);
-            await ReadExactlyAsync(stream, sector, cancellationToken).ConfigureAwait(false);
-            int payloadOffset = sectorSize == CookedSectorSize
-                ? 0
-                : (sector[15] & 0x03) == 1
-                    ? 16
-                    : (sector[15] & 0x03) == 2 && (sector[18] & 0x20) == 0
-                        ? 24
-                        : throw new InvalidOperationException($"CeQuadrat footer LBA {lba:N0} is not a Form-1 data sector.");
-            payload.CopyTo(sector, payloadOffset);
-            if (sectorSize == RawSectorSize)
-            {
-                bool preserveDicQFault = inspection.DicMode2Form1QFaultLbas?.Contains(lba) == true;
-                SkeletonResurrectionService.RebuildForm1ProtectionFields(sector, preserveDicQFault);
-            }
-            stream.Position = checked(lba * sectorSize);
-            await stream.WriteAsync(sector.AsMemory(), cancellationToken).ConfigureAwait(false);
-            progress?.Report(new DicDonorProgress(index + 1, patches.Length, "Applying deterministic CeQuadrat footer layout"));
-        }
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static bool MatchesExpectedHashes(SkeletonInspectionResult inspection, HashCalculationResult hashes)
-    {
-        static bool Match(IReadOnlyDictionary<string, string> actual, string algorithm, string? expected)
-            => string.IsNullOrWhiteSpace(expected) ||
-               actual.TryGetValue(algorithm, out string? value) && value.Equals(expected, StringComparison.OrdinalIgnoreCase);
-
-        return Match(hashes.Hashes, "CRC32", inspection.ExpectedImageCrc32) &&
-               Match(hashes.Hashes, "MD5", inspection.ExpectedImageMd5) &&
-               Match(hashes.Hashes, "SHA-1", inspection.ExpectedImageSha1);
     }
 }

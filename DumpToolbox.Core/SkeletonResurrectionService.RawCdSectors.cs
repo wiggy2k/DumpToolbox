@@ -253,6 +253,14 @@ public sealed partial class SkeletonResurrectionService
         RebuildErrorFields(sector, kind, mode2Form2NoEdc, dicLoggedMode2Form1EccError);
     }
 
+    internal static void ApplyMode1ReservedBytes(Span<byte> sector, ReadOnlySpan<byte> reserved)
+    {
+        if (sector.Length < RawSectorSize || sector[15] != 1 || reserved.Length != 8)
+            throw new ArgumentException("Mode1 reserved override requires a Mode1 frame and eight bytes.");
+        reserved.CopyTo(sector.Slice(2068, 8));
+        CdRawSectorCodec.GenerateEcc(sector, zeroAddress: false);
+    }
+
     private static void ApplyRawHeaderOverride(Span<byte> sector, byte[]? rawHeaderOverride)
     {
         if (rawHeaderOverride is null)

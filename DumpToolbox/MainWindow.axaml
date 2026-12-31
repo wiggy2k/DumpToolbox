@@ -36,7 +36,7 @@
           </Grid>
           <StackPanel Grid.Row="1" Spacing="5">
             <WrapPanel Orientation="Horizontal">
-              <CheckBox x:Name="FindCrcsEdgeRepairCheckBox" Content="Attempt to fix under-dumped Audio edges" IsChecked="False" IsEnabled="True" VerticalAlignment="Center" Margin="0,0,18,0"/>
+              <CheckBox x:Name="FindCrcsEdgeRepairCheckBox" Content="Attempt to fix under-dumped Audio edges" ToolTip.Tip="Recover missing silence and test zero-filled prefixes/suffixes on the first/last audio track. Zero replacement keeps the track length and requires every supplied hash to match." IsChecked="False" IsEnabled="True" VerticalAlignment="Center" Margin="0,0,18,0"/>
               <CheckBox x:Name="FindCrcsPregapScrambleCheckBox" Content="Scramble Track 2 pregap data sectors if present" IsChecked="False" IsEnabled="False" VerticalAlignment="Center" Margin="0,0,18,0"/>
               <CheckBox x:Name="FindCrcsSavePartialCheckBox" Content="Save partial files for manual inspection" IsChecked="False" IsEnabled="True" VerticalAlignment="Center"/>
             </WrapPanel>
@@ -128,9 +128,9 @@
       <TabItem.Header><StackPanel Orientation="Horizontal" Spacing="6"><PathIcon Width="16" Height="16" Data="M7,4 L4,7 L7,10 V8 H15 C17.2,8 19,9.8 19,12 C19,12.7 18.8,13.4 18.5,14 L20,15 C20.6,14.1 21,13.1 21,12 C21,8.7 18.3,6 15,6 H7 Z M17,14 V16 H9 C6.8,16 5,14.2 5,12 C5,11.3 5.2,10.6 5.5,10 L4,9 C3.4,9.9 3,10.9 3,12 C3,15.3 5.7,18 9,18 H17 V20 L20,17 Z"/><TextBlock Text="Convert" VerticalAlignment="Center"/></StackPanel></TabItem.Header><TabControl x:Name="ConvertTabControl" Margin="8"><TabItem Header="ISO2BIN">
       <Grid Margin="12" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,*" RowSpacing="8">
         <StackPanel Grid.Row="0" Spacing="5">
-          <TextBlock Text="Input image (ISO-only; ignored when a CUE is supplied)" FontWeight="SemiBold"/>
+          <TextBlock Text="Input image (2048 ISO or 2352 BIN; ignored when a CUE is supplied)" FontWeight="SemiBold"/>
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-            <TextBox x:Name="IsoInputBox" Grid.Column="0" Watermark="Choose a cooked 2048-byte ISO/BIN when not using a CUE..."/>
+            <TextBox x:Name="IsoInputBox" Grid.Column="0" Watermark="Choose a cooked ISO or raw 2352-byte data BIN..."/>
             <Button x:Name="IsoInputBrowseButton" Grid.Column="1" Click="IsoInputBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
           </Grid>
         </StackPanel>
@@ -152,6 +152,12 @@
             <Button x:Name="IsoXaMetadataClearButton" Grid.Column="2" Content="Clear" Click="IsoXaMetadataClearButton_Click"/>
           </Grid>
           <TextBlock x:Name="IsoXaMetadataStatus" Text="No XA metadata selected." Opacity="0.65" FontSize="11"/>
+          <TextBlock Text="Optional DIC logs" FontWeight="SemiBold"/>
+          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+            <TextBox x:Name="IsoDicLogsBox" Watermark="DIC log folder — use logged sectors and supported rebuild rules"/>
+            <Button x:Name="IsoDicLogsBrowseButton" Grid.Column="1" Content="Browse…" Click="IsoDicLogsBrowse_Click"/>
+            <Button x:Name="IsoDicLogsClearButton" Grid.Column="2" Content="Clear" Click="IsoDicLogsClear_Click"/>
+          </Grid>
         </StackPanel>
 
         <StackPanel Grid.Row="3" Spacing="5">
@@ -172,7 +178,7 @@
 
         <Grid Grid.Row="5" ColumnDefinitions="300,*" ColumnSpacing="16">
           <StackPanel Grid.Column="0" Spacing="5">
-            <TextBlock Text="ISO-only sector mode" FontWeight="SemiBold"/>
+            <TextBlock Text="Cooked input sector mode" FontWeight="SemiBold"/>
             <ComboBox x:Name="IsoModeBox" SelectedIndex="0">
               <ComboBoxItem Content="Auto detect (XA marker; otherwise Mode 1)"/>
               <ComboBoxItem Content="Mode 1"/>
@@ -191,7 +197,7 @@
           <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="8">
             <Button x:Name="IsoConvertButton" Grid.Column="0" Content="Convert" Click="IsoConvertButton_Click"/>
             <Button x:Name="IsoCancelButton" Grid.Column="1" Content="Cancel" Click="IsoCancelButton_Click" IsEnabled="False"/>
-            <CheckBox x:Name="IsoSendToFindCrcsCheckBox" Grid.Column="2" Content="Use resulting BIN as FindCRCs source" IsChecked="False" VerticalAlignment="Center" Margin="8,0,0,0"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12"><CheckBox x:Name="IsoSendToFindCrcsCheckBox" Content="Use resulting BIN as FindCRCs source" IsChecked="False" VerticalAlignment="Center" Margin="8,0,0,0"/><CheckBox x:Name="IsoIgnoreAudioCheckBox" Content="Ignore audio tracks (CUE)" IsChecked="False" Click="IsoIgnoreAudio_Click"/></StackPanel>
             <Button x:Name="IsoClearSavedInputsButton" Grid.Column="4" Click="ClearSavedInputsButton_Click" Classes="icon-button" ToolTip.Tip="Clear saved inputs"><PathIcon Width="17" Height="17" Data="M7,4 H10 L11,3 H13 L14,4 H17 V6 H7 Z M8,7 H16 L15,21 H9 Z"/></Button>
           </Grid>
           <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
@@ -285,9 +291,10 @@
           <Button x:Name="Nrg2BinOutputCueBrowseButton" Grid.Column="2" Click="Nrg2BinOutputCueBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
         </Grid>
 
-        <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="14">
+        <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="14" RowDefinitions="Auto,Auto">
           <CheckBox x:Name="Nrg2BinSaveSubCheckBox" Grid.Column="0" Content="Also save 96-byte subchannel as .sub" IsChecked="False" VerticalAlignment="Center"/>
           <CheckBox x:Name="Nrg2BinSendToFindCrcsCheckBox" Grid.Column="1" Content="Use resulting BIN as FindCRCs source" IsChecked="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          <CheckBox x:Name="Nrg2BinRemoveFirstGapCheckBox" Grid.Row="1" Grid.ColumnSpan="3" Content="Remove first data-track pregap if present" IsChecked="True" Margin="0,6,0,0" Checked="Nrg2BinRemoveFirstGapCheckBox_Changed" Unchecked="Nrg2BinRemoveFirstGapCheckBox_Changed"/>
         </Grid>
 
         <Border Grid.Row="4" BorderBrush="#666666" BorderThickness="1" Padding="8">
@@ -336,9 +343,17 @@
           <Button x:Name="Cdi2BinOutputCueBrowseButton" Grid.Column="2" Click="Cdi2BinOutputCueBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
         </Grid>
 
-        <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="14">
+        <Grid Grid.Row="3" RowDefinitions="Auto,Auto" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="14">
           <CheckBox x:Name="Cdi2BinSaveSubCheckBox" Grid.Column="0" Content="Also save 96-byte subchannel as .sub" IsChecked="False" VerticalAlignment="Center"/>
           <CheckBox x:Name="Cdi2BinSendToFindCrcsCheckBox" Grid.Column="1" Content="Use resulting BIN as FindCRCs source" IsChecked="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          <CheckBox x:Name="Cdi2BinRedumperStyleCheckBox" Grid.Row="1" Grid.Column="0" Content="Redumper-style output" IsChecked="False" Click="Cdi2BinOutputModeChanged" ToolTip.Tip="Replace unreadable data sectors with the selected 00- or 55-filled sector bodies. Leave unchecked to preserve stored sector bytes. The first-track pregap is omitted in both modes."/>
+          <StackPanel x:Name="Cdi2BinErrorFillPanel" Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+            <TextBlock Text="Error-sector fill" VerticalAlignment="Center"/>
+            <ComboBox x:Name="Cdi2BinErrorFillComboBox" SelectedIndex="1" SelectionChanged="Cdi2BinOutputModeChanged" IsEnabled="{Binding IsChecked, ElementName=Cdi2BinRedumperStyleCheckBox}">
+              <ComboBoxItem Content="00"/>
+              <ComboBoxItem Content="55"/>
+            </ComboBox>
+          </StackPanel>
         </Grid>
 
         <Border Grid.Row="4" BorderBrush="#666666" BorderThickness="1" Padding="8">
@@ -386,7 +401,7 @@
           <Button x:Name="SkeletonSourceBrowseButton" Grid.Row="2" Grid.Column="2" Click="SkeletonSourceBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
 
           <TextBlock Grid.Row="3" Grid.Column="0" Text="Source ISO / BIN" FontWeight="SemiBold" VerticalAlignment="Center"/>
-          <TextBox x:Name="SkeletonSourceImageBox" Grid.Row="3" Grid.Column="1" Watermark="Optional ISO/BIN/IMG containing source files..."/>
+          <TextBox x:Name="SkeletonSourceImageBox" Grid.Row="3" Grid.Column="1" Watermark="Optional ISO/BIN/IMG/NRG/MDS/MDF/CDI source image..."/>
           <Button x:Name="SkeletonSourceImageBrowseButton" Grid.Row="3" Grid.Column="2" Click="SkeletonSourceImageBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
 
           <TextBlock Grid.Row="4" Grid.Column="0" Text="Resurrected output image" FontWeight="SemiBold" VerticalAlignment="Center"/>
@@ -485,7 +500,7 @@
     <TabItem>
       <TabItem.Header><StackPanel Orientation="Horizontal" Spacing="6"><PathIcon Width="16" Height="16" Data="M12,2 A10,10 0 1 0 12,22 A10,10 0 1 0 12,2 M12,8 A4,4 0 1 0 12,16 A4,4 0 1 0 12,8 M12,11 A1,1 0 1 0 12,13 A1,1 0 1 0 12,11"/><TextBlock Text="DIC" VerticalAlignment="Center"/></StackPanel></TabItem.Header>
       <Grid Margin="12" RowDefinitions="Auto,Auto,Auto,Auto,*,Auto" RowSpacing="8">
-        <Grid Grid.Row="0" ColumnDefinitions="180,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="6">
+        <Grid Grid.Row="0" ColumnDefinitions="180,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="6">
           <TextBlock Grid.Row="0" Grid.Column="0" Text="DiscImageCreator log folder" FontWeight="SemiBold" VerticalAlignment="Center"/>
           <TextBox x:Name="DicLogPathBox" Grid.Row="0" Grid.Column="1" Watermark="Choose the folder containing the DiscImageCreator log set..."/>
           <Button x:Name="DicLogBrowseButton" Grid.Row="0" Grid.Column="2" Click="DicLogBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
@@ -495,12 +510,16 @@
           <Button x:Name="DicSourceBrowseButton" Grid.Row="1" Grid.Column="2" Click="DicSourceBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
 
           <TextBlock Grid.Row="2" Grid.Column="0" Text="Donor ISO / BIN" FontWeight="SemiBold" VerticalAlignment="Center"/>
-          <TextBox x:Name="DicDonorImageBox" Grid.Row="2" Grid.Column="1" Watermark="Optional 2048-byte ISO or 2352-byte BIN donor (required only for unavailable raw ISO regions)..."/>
+          <TextBox x:Name="DicDonorImageBox" Grid.Row="2" Grid.Column="1" Watermark="Optional ISO/BIN/IMG/NRG/MDS/MDF/CDI source image..."/>
           <Button x:Name="DicDonorBrowseButton" Grid.Row="2" Grid.Column="2" Click="DicDonorBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
 
           <TextBlock Grid.Row="3" Grid.Column="0" Text="Rebuilt output image" FontWeight="SemiBold" VerticalAlignment="Center"/>
           <TextBox x:Name="DicOutputBox" Grid.Row="3" Grid.Column="1" Watermark="Output raw 2352-byte .bin image..."/>
           <Button x:Name="DicOutputBrowseButton" Grid.Row="3" Grid.Column="2" Click="DicOutputBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Browse…"><PathIcon Width="18" Height="18" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/></Button>
+
+          <TextBlock Grid.Row="4" Grid.Column="0" Text="Companion stamp source" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          <TextBox x:Name="DicCompanionStampBox" Grid.Row="4" Grid.Column="1" Watermark="Optional companion ISO/BIN/IMG or extracted MKI stamp text..." ToolTip.Tip="Reuse a companion disc's mkisofs command template with this disc's logged volume and timestamp. Applied only when size and every supplied target hash match. Leave blank to disable."/>
+          <Button x:Name="DicCompanionStampBrowseButton" Grid.Row="4" Grid.Column="2" Content="…" Click="DicCompanionStampBrowseButton_Click" Classes="icon-button" ToolTip.Tip="Choose optional companion stamp source"/>
         </Grid>
 
         <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*,Auto" ColumnSpacing="14">
@@ -537,20 +556,43 @@
           </Grid>
 
           <Grid x:Name="DicWorkspaceGrid" Grid.Row="1" ColumnDefinitions="*,6,*">
-            <Border Grid.Column="0" BorderThickness="1" BorderBrush="#666666" Padding="4" Margin="0,0,5,0">
-                <TreeView x:Name="DicTree" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto">
-                  <TreeView.ItemTemplate>
-                    <TreeDataTemplate ItemsSource="{Binding Children}">
-                      <StackPanel Orientation="Horizontal">
-                        <PathIcon Width="17" Height="17" Margin="0,0,6,0" VerticalAlignment="Center" IsVisible="{Binding IsFolder}" Foreground="#F4C542" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/>
-                        <TextBlock Text="{Binding Status}" Foreground="{Binding StatusForeground}" FontFamily="monospace"/>
-                        <TextBlock Text=" " FontFamily="monospace" IsVisible="{Binding !IsFolder}"/>
-                        <TextBlock Text="{Binding DetailsText}" FontFamily="monospace"/>
-                      </StackPanel>
-                    </TreeDataTemplate>
-                  </TreeView.ItemTemplate>
-                </TreeView>
-            </Border>
+            <Grid Grid.Column="0" RowDefinitions="Auto,*,6,Auto,*" Margin="0,0,5,0">
+              <TextBlock x:Name="DicMatchedTreeHeading" Grid.Row="0" Text="Have / ready — 0" FontWeight="SemiBold" Foreground="LimeGreen" Margin="2,0,0,4"/>
+              <Border Grid.Row="1" BorderThickness="1" BorderBrush="#4F8A4F" Padding="4" CornerRadius="3">
+                  <TreeView x:Name="DicMatchedTree" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                    <TreeView.ItemTemplate>
+                      <TreeDataTemplate ItemsSource="{Binding Children}">
+                        <StackPanel Orientation="Horizontal">
+                          <PathIcon Width="17" Height="17" Margin="0,0,6,0" VerticalAlignment="Center" IsVisible="{Binding IsFolder}" Foreground="#F4C542" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/>
+                          <TextBlock Text="{Binding Status}" Foreground="{Binding StatusForeground}" FontFamily="monospace"/>
+                          <TextBlock Text=" " FontFamily="monospace" IsVisible="{Binding !IsFolder}"/>
+                          <TextBlock Text="{Binding DetailsText}" FontFamily="monospace" IsVisible="{Binding !IsHfsMissingEvidence}"/>
+                          <TextBlock Text="{Binding DetailsText}" Foreground="#C084FC" FontFamily="monospace" IsVisible="{Binding IsHfsMissingEvidence}"/>
+                        </StackPanel>
+                      </TreeDataTemplate>
+                    </TreeView.ItemTemplate>
+                  </TreeView>
+              </Border>
+
+              <GridSplitter Grid.Row="2" Height="6" HorizontalAlignment="Stretch" ResizeDirection="Rows"/>
+
+              <TextBlock x:Name="DicOutstandingTreeHeading" Grid.Row="3" Text="Need / unknown — 0 needed, 0 unknown" FontWeight="SemiBold" Foreground="OrangeRed" Margin="2,4,0,4"/>
+              <Border Grid.Row="4" BorderThickness="1" BorderBrush="#A75B4A" Padding="4" CornerRadius="3">
+                  <TreeView x:Name="DicOutstandingTree" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                    <TreeView.ItemTemplate>
+                      <TreeDataTemplate ItemsSource="{Binding Children}">
+                        <StackPanel Orientation="Horizontal">
+                          <PathIcon Width="17" Height="17" Margin="0,0,6,0" VerticalAlignment="Center" IsVisible="{Binding IsFolder}" Foreground="#F4C542" Data="M3,5 C3,3.9 3.9,3 5,3 H9 L11,5 H19 C20.1,5 21,5.9 21,7 V8 H6.2 L3,18.5 Z M6.2,9 H22 L19,20 H3 Z"/>
+                          <TextBlock Text="{Binding Status}" Foreground="{Binding StatusForeground}" FontFamily="monospace"/>
+                          <TextBlock Text=" " FontFamily="monospace" IsVisible="{Binding !IsFolder}"/>
+                          <TextBlock Text="{Binding DetailsText}" FontFamily="monospace" IsVisible="{Binding !IsHfsMissingEvidence}"/>
+                          <TextBlock Text="{Binding DetailsText}" Foreground="#C084FC" FontFamily="monospace" IsVisible="{Binding IsHfsMissingEvidence}"/>
+                        </StackPanel>
+                      </TreeDataTemplate>
+                    </TreeView.ItemTemplate>
+                  </TreeView>
+              </Border>
+            </Grid>
 
             <GridSplitter x:Name="DicLogSplitter" Grid.Column="1" Width="6" HorizontalAlignment="Stretch"/>
 

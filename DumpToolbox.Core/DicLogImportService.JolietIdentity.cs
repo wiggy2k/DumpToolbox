@@ -15,18 +15,34 @@ public sealed partial class DicLogImportService
         bool forceMatchedJolietNames = false,
         CancellationToken cancellationToken = default,
         JolietRecordOrdering? recordOrderingOverride = null,
-        JolietPathTableOrdering? pathTableOrderingOverride = null)
+        JolietPathTableOrdering? pathTableOrderingOverride = null,
+        JolietNamingVariation? namingVariation = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Task.Run(
-            () => ApplyMatchedJolietNamesCore(
+            () =>
+            {
+                if (!forceMatchedJolietNames && recordOrderingOverride is null && pathTableOrderingOverride is null && namingVariation is null &&
+                    DicVerifiedDonorMetadata.StillMatches(inspection, cancellationToken))
+                    return new DicJolietNameUpdateResult(false, 0, 0, 0, "target-verified donor metadata",
+                        ["Preserved filesystem metadata from the complete hash-verified raw reconstruction; Joliet synthesis is unnecessary."]);
+                // Resumed working BINs may contain metadata copied by an older
+                // donor pass. Restore primary evidence before deriving Joliet dates.
+                int restored = RestoreLoggedPrimaryMetadata(inspection, cancellationToken);
+                var update = ApplyMatchedJolietNamesCore(
                 inspection,
                 matches,
                 sourceDirectory,
                 forceMatchedJolietNames,
                 recordOrderingOverride,
                 pathTableOrderingOverride,
-                cancellationToken),
+                namingVariation,
+                cancellationToken);
+                return restored == 0 ? update : update with
+                {
+                    Warnings = update.Warnings.Append($"Restored {restored:N0} primary metadata sector(s) from DIC log evidence before Joliet synthesis.").ToArray()
+                };
+            },
             cancellationToken);
     }
 
@@ -40,7 +56,8 @@ public sealed partial class DicLogImportService
         JolietRecordOrdering recordOrdering,
         JolietPathTableOrdering pathTableOrdering,
         IProgress<DicDonorProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        JolietNamingVariation? namingVariation = null)
     {
         ArgumentNullException.ThrowIfNull(inspection);
         ArgumentNullException.ThrowIfNull(matches);
@@ -71,7 +88,7 @@ public sealed partial class DicLogImportService
                 forceMatchedJolietNames,
                 cancellationToken,
                 recordOrdering,
-                pathTableOrdering).ConfigureAwait(false);
+                pathTableOrdering, namingVariation).ConfigureAwait(false);
 
             if (!update.Updated)
                 TryDeleteJolietOrderingCandidate(destinationPath);
@@ -84,7 +101,7 @@ public sealed partial class DicLogImportService
         }
     }
 
-    private static async Task CopyJolietOrderingCandidateAsync(
+    internal static async Task CopyJolietOrderingCandidateAsync(
         string sourcePath,
         string destinationPath,
         IProgress<DicDonorProgress>? progress,
@@ -141,9 +158,14 @@ public sealed partial class DicLogImportService
         bool forceMatchedJolietNames,
         JolietRecordOrdering? recordOrderingOverride,
         JolietPathTableOrdering? pathTableOrderingOverride,
-        CancellationToken cancellationToken)
+        JolietNamingVariation? namingVariation,
+        CancellationToken cancellationToken,
+        List<ImageBytePatch>? previewPatches = null)
     {
         var warnings = new List<string>();
+        bool usePrimaryNames = namingVariation?.UsePrimaryIsoNames == true;
+        if (usePrimaryNames && previewPatches is null)
+            throw new InvalidOperationException("ISO9660-name Joliet hypotheses must be previewed and hash-verified before acceptance.");
         if (inspection.SourceKind != SkeletonSourceKind.DiscImageCreator ||
             (inspection.ImageKind != SkeletonImageKind.Raw2352 &&
              inspection.ImageKind != SkeletonImageKind.Cooked2048))
@@ -151,9 +173,9 @@ public sealed partial class DicLogImportService
             return new DicJolietNameUpdateResult(false, 0, 0, 0, "not-DIC", warnings);
         }
 
-        // v0.1.9: an ISO9660-only disc must not be rejected for lacking Joliet pathname
-        // evidence.  Establish that a real Joliet SVD exists before inspecting source
-        // names; otherwise there is no supplementary namespace to reconstruct.
+        // An ISO9660-only disc must not be rejected for lacking Joliet pathname evidence. Establish that a
+        // real Joliet SVD exists before inspecting source names; otherwise there is no supplementary
+        // namespace to reconstruct.
         if (!TryReadJolietSvdFromSkeleton(inspection, out long svdLba, out byte[]? svdPayload, cancellationToken))
             return new DicJolietNameUpdateResult(false, 0, 0, 0, "ISO9660-only", warnings);
 
@@ -166,6 +188,9 @@ public sealed partial class DicLogImportService
 
         if (ordinaryEntries.Length == 0)
             return new DicJolietNameUpdateResult(false, 0, 0, 0, "no ordinary files", warnings);
+
+        JolietNamingRuleService.ResolveForInspection(inspection, out var ordinalWriterIdentity, out _);
+        var ordinalPolicy = SkeletonResurrectionService.HexOrdinalWriterPolicy(ordinalWriterIdentity);
 
         bool matchesAlreadyContainMountedDiscNames = matches.Values.Any(match =>
             match.MatchMethod.Equals(MountedDiscJolietPathService.MatchMethod, StringComparison.Ordinal));
@@ -187,6 +212,11 @@ public sealed partial class DicLogImportService
         int supplementaryOnlyZeroLengthAliases = 0;
         var zeroLengthPrimaryAnchors = new List<(string PrimaryPath, DicFileRecord Record)>();
         var missingNameEvidence = new List<string>();
+        string[] zeroSourcePaths = Directory.Exists(sourceDirectory)
+            ? Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories)
+                .Where(path => new FileInfo(path).Length == 0)
+                .Select(path => NormalizeIsoPath(DiscExtractionHostNames.DecodePath(Path.GetRelativePath(sourceDirectory, path)))).ToArray()
+            : [];
 
         foreach (SkeletonContentEntry entry in ordinaryEntries)
         {
@@ -199,7 +229,11 @@ public sealed partial class DicLogImportService
                 .Equals(NormalizeIsoPath(isoPath), StringComparison.OrdinalIgnoreCase) &&
                 GetDicLoggedAliases(entry).Length > 1;
 
-            if (hasDicLongAlias)
+            if (usePrimaryNames)
+            {
+                candidatePath = NormalizeIsoPath(isoPath);
+            }
+            else if (hasDicLongAlias)
             {
                 dicAliasesUsed++;
             }
@@ -222,25 +256,34 @@ public sealed partial class DicLogImportService
                 }
                 else if (!string.IsNullOrWhiteSpace(relative))
                 {
-                    string normalizedRelative = NormalizeIsoPath(relative);
+                    string normalizedRelative = NormalizeIsoPath(relative, namingVariation?.PreserveSourceNullSuffix == true);
+                    // Older saved matches may predate the ordinal identity tag.
+                    // Revalidate against the actual supplied tree, not just the
+                    // alias shape, so a rescan is unnecessary when files remain.
+                    bool provenHexOrdinalPath = matchComesFromSelectedSource &&
+                        isoPath.Split('/').Any(component => Regex.IsMatch(component,
+                            @"^[A-Z0-9_]{0,3}_[0-9A-F]{4}(?:\.[^.]+)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) &&
+                        NormalizeIsoPath(DiscExtractionHostNames.DecodePath(Path.GetRelativePath(sourceDirectory, match.SourcePath)))
+                            .Equals(normalizedRelative, StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(match.SourcePath) && new FileInfo(match.SourcePath).Length == entry.DataLength &&
+                        SkeletonResurrectionService.Prefix3HexOrdinalPathProjectsToTarget(sourceDirectory, relative, isoPath,
+                            primoLiteralPrefix: ordinalPolicy.LiteralSpacePrefix, allowShortPrefix: ordinalPolicy.AllowShortPrefix);
                     // Later-stage matchers can prove source identity even when the long Joliet
                     // name cannot project back to an unrelated primary ISO9660 short alias.
                     // Once that identity has been proven, preserve the recovered source-relative
                     // pathname as authoritative Joliet evidence instead of rejecting it again.
-                    bool relativePathMatches = MatchedJolietPathCanBeUsed(
+                    bool relativePathMatches = provenHexOrdinalPath || MatchedJolietPathCanBeUsed(
                         normalizedRelative,
                         isoPath,
                         match.MatchMethod,
                         forceMatchedJolietNames: false);
 
-                    // v0.1.12: the collision-alias matcher is deliberately stricter than
-                    // the ordinary Joliet projection matcher: it requires parent-path
-                    // compatibility, a recognised ISO9660 collision family, exact file
-                    // size, and bidirectional uniqueness. Once that stronger matcher has
-                    // accepted a source file, its long relative pathname is trustworthy
-                    // Joliet evidence even though the ordinary projection test cannot map
-                    // e.g. MAR20092.CAB back to Mar2009_d3dx10_41_x86.cab.
-                    if (MatchedJolietPathCanBeUsed(
+                    // The collision-alias matcher is deliberately stricter than the ordinary Joliet projection matcher:
+                    // it requires parent-path compatibility, a recognised ISO9660 collision family, exact file size, and
+                    // bidirectional uniqueness. Once that stronger matcher has accepted a source file, its long relative
+                    // pathname can supply the Joliet spelling even if ordinary projection cannot
+                    // recover the long name from the numeric alias.
+                    if (provenHexOrdinalPath || MatchedJolietPathCanBeUsed(
                             normalizedRelative,
                             isoPath,
                             match.MatchMethod,
@@ -261,6 +304,11 @@ public sealed partial class DicLogImportService
                     missingNameEvidence.Add(entry.Path);
                 }
             }
+            else if (entry.DataLength == 0 && TryResolveZeroLengthJolietPath(isoPath, ordinaryEntries, matches, zeroSourcePaths) is string zeroPath)
+            {
+                candidatePath = zeroPath;
+                sourcePathsUsed++;
+            }
             else if (entry.DataLength == 0 && IsSafeZeroLengthPrimaryJolietFallback(isoPath))
             {
                 // A genuine zero-byte file has no payload to match, so an extracted
@@ -276,15 +324,25 @@ public sealed partial class DicLogImportService
                 missingNameEvidence.Add(entry.Path);
             }
 
+            // Windows removes terminal dots when extracting a file. Restore only
+            // dots explicitly present in the logged literal primary basename;
+            // the matched long-name spelling and parent identity stay intact.
+            if (namingVariation?.RestorePrimaryTrailingDots == true)
+                candidatePath = RestoreLoggedLiteralTrailingDots(candidatePath, isoPath);
+
             PrimaryDirectoryMetadata? primaryRecordMetadata = directoryMetadata.TryGetValue(NormalizeIsoPath(isoPath), out PrimaryDirectoryMetadata? foundPrimaryRecord)
                 ? foundPrimaryRecord
                 : null;
+            if (directoryMetadata is PrimaryDirectoryMetadataIndex physicalIndex &&
+                physicalIndex.TryFile(entry.IsoRecordExtentLba ?? entry.ExtentLba, entry.DataLength, isoPath,
+                    out _, out var physicalFileMetadata))
+                primaryRecordMetadata = physicalFileMetadata;
             byte[]? primarySystemUse = primaryRecordMetadata?.SystemUse;
             byte[]? primaryRawRecordingTime = primaryRecordMetadata?.RawRecordingTime;
-
             var reconstructedFile = new DicFileRecord(
                 candidatePath,
-                entry.IsoRecordExtentLba ?? entry.ExtentLba,
+                entry.DataLength == 0 && primaryRecordMetadata is { PrimaryDataLength: 0, PrimaryExtentLba: long rawEmptyExtent }
+                    ? rawEmptyExtent : entry.IsoRecordExtentLba ?? entry.ExtentLba,
                 entry.DataLength,
                 0,
                 0,
@@ -295,10 +353,28 @@ public sealed partial class DicLogImportService
                 Sequence: primaryRecordMetadata?.PrimaryRecordOrder ?? int.MaxValue,
                 OriginalPath: NormalizeIsoPath(isoPath),
                 SystemUse: primarySystemUse,
-                RawRecordingTime: primaryRawRecordingTime);
+                RawRecordingTime: primaryRawRecordingTime,
+                IdentifierPadding: primaryRecordMetadata?.IdentifierPadding ?? 0)
+            { RawFileIdentifier = primaryRecordMetadata?.RawFileIdentifier };
             files.Add(reconstructedFile);
             if (entry.DataLength == 0)
                 zeroLengthPrimaryAnchors.Add((NormalizeIsoPath(isoPath), reconstructedFile));
+        }
+
+        foreach (var associated in inspection.Entries.Where(e => !e.IsSpecial && (e.IsoFileFlags & 4) != 0))
+        {
+            string primaryPath = NormalizeIsoPath(associated.IsoOriginalPath ?? associated.Path);
+            var owners = files.Where(f => (f.Flags & IsoDirectoryRecordFlags.Associated) == 0 &&
+                NormalizeIsoPath(f.OriginalPath ?? f.Path).Equals(primaryPath, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (owners.Length != 1) continue;
+            directoryMetadata.TryGetValue(associated.Path, out var ownMetadata);
+            files.Add(new DicFileRecord(owners[0].Path, associated.IsoRecordExtentLba ?? associated.ExtentLba,
+                associated.DataLength, 0, 0, 0, associated.PathAliases, associated.RecordingTime,
+                (IsoDirectoryRecordFlags)associated.IsoFileFlags,
+                Sequence: ownMetadata?.PrimaryRecordOrder ?? owners[0].Sequence,
+                OriginalPath: primaryPath, SystemUse: ownMetadata?.SystemUse,
+                RawRecordingTime: ownMetadata?.RawRecordingTime,
+                IdentifierPadding: ownMetadata?.IdentifierPadding ?? 0));
         }
 
         if (forcedSourcePathsUsed > 0)
@@ -318,15 +394,13 @@ public sealed partial class DicLogImportService
             return new DicJolietNameUpdateResult(false, matchedUsed, dicAliasesUsed, sourcePathsUsed, "incomplete Joliet names", warnings);
         }
 
-        // v0.1.29: a supplementary/Joliet tree can legitimately contain more
-        // zero-byte file names than the primary ISO9660 tree.  A zero-byte file has
-        // no payload/hash with which DIC can distinguish aliases, so the primary
-        // import may collapse several Joliet-only names onto one zero-length primary
-        // record.  Preserve additional zero-byte names from the supplied source tree
-        // only when their parent directory maps uniquely to DIC primary metadata and
-        // that primary directory has exactly one proven zero-length extent.  The extra
-        // names then safely share that same zero-length extent; no payload bytes move.
-        if (Directory.Exists(sourceDirectory) && zeroLengthPrimaryAnchors.Count > 0)
+        // A supplementary/Joliet tree can legitimately contain more zero-byte file names than the primary
+        // ISO9660 tree. A zero-byte file has no payload/hash with which DIC can distinguish aliases, so the
+        // primary import may collapse several Joliet-only names onto one zero-length primary record. Preserve
+        // additional zero-byte names from the supplied source tree only when their parent directory maps
+        // uniquely to DIC primary metadata and that primary directory has exactly one proven zero-length
+        // extent. The extra names then safely share that same zero-length extent; no payload bytes move.
+        if (!usePrimaryNames && Directory.Exists(sourceDirectory) && zeroLengthPrimaryAnchors.Count > 0)
         {
             static string ParentIsoPath(string value)
             {
@@ -340,7 +414,7 @@ public sealed partial class DicLogImportService
             {
                 sourceZeroFiles = Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories)
                     .Where(path => new FileInfo(path).Length == 0)
-                    .Select(path => NormalizeIsoPath(Path.GetRelativePath(sourceDirectory, path)))
+                    .Select(path => NormalizeIsoPath(DiscExtractionHostNames.DecodePath(Path.GetRelativePath(sourceDirectory, path))))
                     .OrderBy(path => path, StringComparer.Ordinal)
                     .ToArray();
             }
@@ -355,6 +429,16 @@ public sealed partial class DicLogImportService
 
                 // If the logical record already exists, retain the exact source/Joliet
                 // casing rather than creating a second case-only duplicate.
+                // A supplied Windows filename may also be the physical counterpart
+                // of a restored trailing-dot spelling. It is one identity, not an
+                // additional supplementary-only zero-byte alias.
+                if (matches.Values.Any(match => match.Entry.DataLength == 0 &&
+                    !string.IsNullOrWhiteSpace(match.SourceRelativePath) &&
+                    NormalizeIsoPath(match.SourceRelativePath).EndsWith('.') &&
+                    NormalizeIsoPath(match.SourceRelativePath).TrimEnd('.').Equals(sourceZeroPath, StringComparison.OrdinalIgnoreCase) &&
+                    SourcePathIsInsideDirectory(match.SourcePath, sourceDirectory) &&
+                    NormalizeIsoPath(DiscExtractionHostNames.DecodePath(Path.GetRelativePath(sourceDirectory, match.SourcePath))).Equals(sourceZeroPath, StringComparison.OrdinalIgnoreCase)))
+                    continue;
                 int existingIndex = files.FindIndex(file =>
                     file.DataLength == 0 && file.Path.Equals(sourceZeroPath, StringComparison.OrdinalIgnoreCase));
                 if (existingIndex >= 0)
@@ -400,6 +484,14 @@ public sealed partial class DicLogImportService
         long volumeSpaceSize = inspection.SectorCount;
         HashSet<long> existingJolietMetadata = DiscoverJolietMetadataLbas(inspection, cancellationToken);
         var metadata = new Dictionary<long, byte[]> { [svdLba] = (byte[])svdPayload!.Clone() };
+        byte[]? primaryDescriptorEvidence = null;
+        using (var descriptorStream = File.OpenRead(inspection.SkeletonPath))
+        {
+            var frame = new byte[RawSectorSize]; var payload = new byte[CookedSectorSize];
+            for (long index = 16; index < Math.Min(64, inspection.SectorCount); index++)
+                if (TryReadLogical2048(descriptorStream, inspection, inspection.BaseLba + index, frame, payload, cancellationToken) && IsPrimaryVolumeDescriptor(payload))
+                { primaryDescriptorEvidence = (byte[])payload.Clone(); break; }
+        }
         var attemptWarnings = new List<string>();
         DateTimeOffset defaultRecordingTime = TryReadIsoDirectoryTimestamp(svdPayload!.AsSpan(174, 7), out DateTimeOffset rootTime)
             ? rootTime
@@ -430,10 +522,19 @@ public sealed partial class DicLogImportService
             originalVolumeEvidence.PrimaryDescriptorVolumeSpaceSizes,
             originalVolumeEvidence.SupplementaryDescriptorVolumeSpaceSizes);
 
-        string description = sourcePathsUsed > 0
+        if (usePrimaryNames)
+            warnings.Add("JOLIET HYPOTHESIS: Using logged primary ISO9660 names and directory layout. This does not establish Joliet identities; every original whole-image hash must verify before acceptance.");
+        string description = usePrimaryNames ? "unverified primary ISO9660 pathname hypothesis; whole-image hash verification required" : sourcePathsUsed > 0
             ? "validated matched Joliet source paths, with DIC primary ISO9660 extents/sizes/timestamps/flags and fresh supplementary records"
             : "DIC-supplied long-name aliases";
         CeQuadratLinkTableContext? ceQuadratLinkTable = TryReadCeQuadratLinkTableContext(inspection, cancellationToken);
+        bool nativeUniformXaLayout = !usePrimaryNames && namingVariation is null &&
+            recordOrderingOverride is null && pathTableOrderingOverride is null &&
+            files.Count == ordinaryEntries.Length && sourcePathsUsed == ordinaryEntries.Length &&
+            primaryDescriptorEvidence is { Length: >= 2048 } &&
+            ReadPrimaryIdentifierForMastering(primaryDescriptorEvidence, 8, 32).Equals("CD-RTOS CD-BRIDGE", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(ReadPrimaryIdentifierForMastering(primaryDescriptorEvidence, 574, 128)) &&
+            DicLoggedUniformXaLayout.Matches(inspection, ReadFillEvidence(inspection, cancellationToken), cancellationToken);
         if (!TrySynthesizeJolietMetadata(
                 volume,
                 metadata,
@@ -444,7 +545,11 @@ public sealed partial class DicLogImportService
                 directoryMetadata,
                 ceQuadratLinkTable,
                 recordOrderingOverride,
-                pathTableOrderingOverride))
+                pathTableOrderingOverride,
+                !usePrimaryNames && Directory.Exists(sourceDirectory)
+                    ? ReadRetainedEmptyDirectoryPaths(sourceDirectory, cancellationToken)
+                    : Array.Empty<string>(), namingVariation, inspection.DicNeroProjects, primaryDescriptorEvidence,
+                ReadCapturedExactJolietRootLengths(inspection, cancellationToken), nativeUniformXaLayout))
         {
             warnings.AddRange(attemptWarnings);
             warnings.Add("The reconstructed Joliet names would not fit safely in the original supplementary metadata area, so it was left unchanged.");
@@ -456,19 +561,9 @@ public sealed partial class DicLogImportService
         // a later source tree (which may come from another pressing) to overwrite them.
         HashSet<long> exactMainInfo = inspection.DicExactMainInfoLbas?.ToHashSet() ?? new HashSet<long>();
 
-        // v0.1.42: an LBA appearing in the mainInfo "complete sector" index is not by
-        // itself sufficient reason to suppress stronger SVD structural evidence.  Some
-        // DIC logs expose a complete-looking zero/placeholder Main Channel dump for an
-        // LBA that the preserved Joliet SVD simultaneously declares as a path-table
-        // location. Unreal Gold demonstrates this at its supplementary Type-L/Type-M
-        // path tables: blindly trusting the index removed the correctly synthesized
-        // tables and left the sectors zero.
-        //
-        // Preserve an overlapping mainInfo sector only when the current skeleton really
-        // contains non-zero logical user data there.  A zero logical payload cannot be
-        // the original contents of a declared, non-empty Joliet path table, so in that
-        // conflict the SVD + validated source-tree reconstruction is the stronger and
-        // internally consistent evidence.
+        // A mainInfo placeholder can overlap a nonempty Joliet path table declared by the SVD. Preserve the
+        // captured sector only if it has nonzero logical data. Otherwise use the validated source tree to
+        // reconstruct the table.
         var zeroExactMainInfoOverrides = new List<long>();
         var nonZeroExactMainInfoOverlaps = new List<long>();
         if (exactMainInfo.Count > 0)
@@ -529,7 +624,8 @@ public sealed partial class DicLogImportService
             return new DicJolietNameUpdateResult(false, matchedUsed, dicAliasesUsed, sourcePathsUsed, "overlap rejected", warnings);
         }
 
-        Dictionary<long, byte[]> primarySnapshot = SnapshotRawSectors(inspection, primaryIsoMetadata, cancellationToken);
+        Dictionary<long, byte[]>? primarySnapshot = previewPatches is null
+            ? SnapshotRawSectors(inspection, primaryIsoMetadata, cancellationToken) : null;
 
         // A different record ordering can change directory-sector packing and, in
         // turn, the set of supplementary sectors used by the generated tree. The
@@ -552,11 +648,11 @@ public sealed partial class DicLogImportService
                 $"JOLIET: Cleared {staleJolietMetadata.Length:N0} stale supplementary metadata sector(s) left by the prior generated layout before installing this candidate.");
         }
 
-        PatchRawMetadataSectors(inspection, metadata, cancellationToken);
-        RestoreRawSectors(inspection, primarySnapshot, cancellationToken);
+        PatchRawMetadataSectors(inspection, metadata, cancellationToken, previewPatches);
+        if (primarySnapshot is not null) RestoreRawSectors(inspection, primarySnapshot, cancellationToken);
 
         warnings.Add(
-            $"Primary ISO9660 metadata was preserved byte-for-byte while Joliet metadata was reconstructed ({primarySnapshot.Count:N0} protected filesystem-metadata sector(s)).");
+            $"Primary ISO9660 metadata was preserved byte-for-byte while Joliet metadata was reconstructed ({primaryIsoMetadata.Count:N0} protected filesystem-metadata sector(s)).");
         if (sourcePathsUsed > 0)
             warnings.Add($"Used {sourcePathsUsed:N0} validated Joliet source pathname(s) to recover supplementary names/casing while retaining DIC primary extents and sizes.");
         if (dicAliasesUsed > 0)
@@ -572,7 +668,7 @@ public sealed partial class DicLogImportService
             matchedUsed,
             dicAliasesUsed,
             sourcePathsUsed,
-            "validated Joliet source paths -> DIC primary ISO records",
+            usePrimaryNames ? "primary ISO9660 pathname hypothesis" : "validated Joliet source paths -> DIC primary ISO records",
             warnings)
         {
             RecordOrdering = selectedRecordOrdering,
@@ -608,7 +704,7 @@ public sealed partial class DicLogImportService
 
         // A '~' component is explicit evidence that the primary name may be a
         // generated short alias, so it is not trustworthy enough to stand in for
-        // an unknown Joliet name.  Clean primary names such as ALONE_CD1.DAT are
+        // an unknown Joliet name.  Unaliased primary names are
         // safe conservative fallbacks for zero-byte entries with no source payload.
         return components.All(component => !component.Contains('~'));
     }
@@ -651,7 +747,7 @@ public sealed partial class DicLogImportService
 
         string sourceLeaf = Regex.Replace(source[^1].Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
         string targetLeaf = Regex.Replace(target[^1].Normalize(NormalizationForm.FormC), @";\d+$", string.Empty);
-        string projected = ProjectJolietNameToIsoLevel1(sourceLeaf, isFile: true);
+        string projected = JolietNameProjection.ToIsoLevel1(sourceLeaf, isFile: true);
 
         static (string Stem, string Extension) SplitFileComponent(string value)
         {
@@ -693,6 +789,7 @@ public sealed partial class DicLogImportService
 
     private static bool JolietComponentMatchesPrimaryComponent(string sourceComponent, string targetComponent, bool isFile)
     {
+        if (isFile && SkeletonResurrectionService.DotFileProjectsToPrimary(sourceComponent, targetComponent)) return true;
         string source = sourceComponent.Normalize(NormalizationForm.FormC);
         string target = targetComponent.Normalize(NormalizationForm.FormC);
         if (isFile && target.Length > 1 && target[^1] == '.')
@@ -700,201 +797,30 @@ public sealed partial class DicLogImportService
 
         if (source.Equals(target, StringComparison.OrdinalIgnoreCase))
             return true;
-        if (ProjectJolietNameToIsoLevel1(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
+        if (JolietNameProjection.ToIsoLevel1(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
             return true;
-        if (ProjectJolietNameToIsoLevel2(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (ProjectJolietNameByElidingPunctuation(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (ProjectJolietNameByRemovingSeparators(source, isFile)
-            .Equals(ProjectJolietNameByRemovingSeparators(target, isFile), StringComparison.OrdinalIgnoreCase))
-            return true;
-        return JolietNameMatchesNumericShortAlias(source, target, isFile);
-    }
-
-    private static bool JolietNameMatchesNumericShortAlias(string source, string target, bool isFile)
-    {
-        static string KeepShortNameCharacters(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string sourceStem = source;
-        string sourceExtension = string.Empty;
-        string targetStem = target;
-        string targetExtension = string.Empty;
         if (isFile)
         {
-            int sourceDot = source.LastIndexOf('.');
-            if (sourceDot > 0 && sourceDot < source.Length - 1)
+            int extensionDot = source.LastIndexOf('.');
+            if (extensionDot > 0 && source[..extensionDot].Contains('.'))
             {
-                sourceStem = source[..sourceDot];
-                sourceExtension = source[(sourceDot + 1)..];
-            }
-            int targetDot = target.LastIndexOf('.');
-            if (targetDot > 0 && targetDot < target.Length - 1)
-            {
-                targetStem = target[..targetDot];
-                targetExtension = target[(targetDot + 1)..];
+                string withoutStemDots = source[..extensionDot].Replace(".", string.Empty, StringComparison.Ordinal)
+                    + source[extensionDot..];
+                if (JolietNameProjection.ToIsoLevel1(withoutStemDots, true).Equals(target, StringComparison.OrdinalIgnoreCase))
+                    return true;
             }
         }
-
-        // Some mastering tools encode a collision short-name suffix as _N rather
-        // than the DOS-style ~N.  Cumhuriyet Bonus Disc is one such example:
-        // "3D_Modeller" -> "3D_MOD_1" and long media filenames similarly
-        // become PREFIX_1.  Accept either delimiter, while leaving exact size/full
-        // path/reverse-uniqueness as the authority for source matching.
-        // ISO9660/DOS-style short names may retain punctuation such as '&' in the
-        // six-character prefix (for example Sam& Shara -> SAM&SH~1). Keep the
-        // accepted set aligned with IsIso83Character, excluding '~' because it is
-        // the numeric-alias delimiter here.
-        Match match = Regex.Match(
-            targetStem,
-            @"^(?<prefix>[A-Z0-9_$%\-@!#&(){}^`']{1,6})(?:~|_)(?<n>[1-9][0-9]*)$",
-            RegexOptions.IgnoreCase);
-        if (!match.Success)
-            return false;
-
-        string normalizedSourceStem = KeepShortNameCharacters(sourceStem);
-        string prefix = match.Groups["prefix"].Value.ToUpperInvariant();
-        string comparableSourceStem = normalizedSourceStem.Replace("_", string.Empty, StringComparison.Ordinal);
-        string comparablePrefix = KeepShortNameCharacters(prefix).Replace("_", string.Empty, StringComparison.Ordinal);
-        if (comparablePrefix.Length == 0 ||
-            comparableSourceStem.Length < comparablePrefix.Length ||
-            !comparableSourceStem.StartsWith(comparablePrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (!isFile)
+        if (JolietNameProjection.ToIsoLevel2(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
             return true;
-
-        string normalizedSourceExtension = KeepShortNameCharacters(sourceExtension);
-        string normalizedTargetExtension = KeepShortNameCharacters(targetExtension);
-        if (normalizedTargetExtension.Length == 0)
-            return normalizedSourceExtension.Length == 0;
-
-        string expectedExtension = normalizedSourceExtension.Length <= 3
-            ? normalizedSourceExtension
-            : normalizedSourceExtension[..3];
-        return expectedExtension.Equals(normalizedTargetExtension, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ProjectJolietNameToIsoLevel1(string value, bool isFile)
-    {
-        return ProjectJolietNameReplacingPunctuation(value, isFile, isFile ? 8 : 8, 3);
-    }
-
-    private static string ProjectJolietNameToIsoLevel2(string value, bool isFile)
-    {
-        return ProjectJolietNameReplacingPunctuation(value, isFile, isFile ? 27 : 31, 3);
-    }
-
-    private static string ProjectJolietNameReplacingPunctuation(string value, bool isFile, int stemLimit, int extensionLimit)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string NormalizePart(string part, int maxLength)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
-                builder.Append(allowed ? ch : '_');
-            }
-            string result = builder.ToString();
-            return result.Length <= maxLength ? result : result[..maxLength];
-        }
-
-        string projectedStem = NormalizePart(stem, stemLimit);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-        string projectedExtension = NormalizePart(extension, extensionLimit);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
-    }
-
-    private static string ProjectJolietNameByElidingPunctuation(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string KeepDCharacters(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string projectedStem = KeepDCharacters(stem);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-        string projectedExtension = KeepDCharacters(extension);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
-    }
-
-    private static string ProjectJolietNameByRemovingSeparators(string value, bool isFile)
-    {
-        string stem = value;
-        string extension = string.Empty;
-        if (isFile)
-        {
-            int dot = value.LastIndexOf('.');
-            if (dot > 0 && dot < value.Length - 1)
-            {
-                stem = value[..dot];
-                extension = value[(dot + 1)..];
-            }
-        }
-
-        static string KeepAlphaNumeric(string part)
-        {
-            var builder = new StringBuilder(part.Length);
-            foreach (char raw in part.Normalize(NormalizationForm.FormC))
-            {
-                char ch = char.ToUpperInvariant(raw);
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
-                    builder.Append(ch);
-            }
-            return builder.ToString();
-        }
-
-        string projectedStem = KeepAlphaNumeric(stem);
-        if (!isFile || extension.Length == 0)
-            return projectedStem;
-        string projectedExtension = KeepAlphaNumeric(extension);
-        return projectedExtension.Length == 0 ? projectedStem : projectedStem + "." + projectedExtension;
+        if (JolietNameProjection.ElidePunctuation(source, isFile).Equals(target, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (JolietNameProjection.ToIsoLevel1(JolietNameProjection.ElidePunctuation(source, isFile), isFile)
+            .Equals(target, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (JolietNameProjection.RemoveSeparators(source, isFile)
+            .Equals(JolietNameProjection.RemoveSeparators(target, isFile), StringComparison.OrdinalIgnoreCase))
+            return true;
+        return JolietNameProjection.MatchesNumericShortAlias(source, target, isFile);
     }
 
     private static bool TryResolvePrimaryDirectoryMetadata(
@@ -994,6 +920,68 @@ public sealed partial class DicLogImportService
            method.Equals("ISO9660 exact relative path+filename+size", StringComparison.OrdinalIgnoreCase) ||
            MatchMethodProvesJolietIdentity(method);
 
+    internal static string? TryResolveZeroLengthJolietPath(string primaryPath,
+        IReadOnlyList<SkeletonContentEntry> entries, IReadOnlyDictionary<string, SkeletonSourceMatch> matches,
+        IReadOnlyList<string> sourceZeroPaths)
+    {
+        static string Parent(string path)
+        {
+            string normalized = NormalizeIsoPath(path);
+            int slash = normalized.LastIndexOf('/');
+            return slash <= 0 ? "/" : normalized[..slash];
+        }
+        string parent = Parent(primaryPath);
+        int zeroRecords = entries.Count(entry => entry.DataLength == 0 &&
+            Parent(SelectDicIsoPath(entry)).Equals(parent, StringComparison.OrdinalIgnoreCase));
+        // The selected source root already identifies the disc root. It does
+        // not need a nonempty sibling file to establish that parent identity.
+        string[] sourceParents = parent == "/" ? ["/"] : matches.Values.Where(match => match.Entry.DataLength > 0 &&
+                Parent(SelectDicIsoPath(match.Entry)).Equals(parent, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(match.SourceRelativePath) && MatchMethodTrustsRelativePath(match.MatchMethod))
+            .Select(match => Parent(match.SourceRelativePath!)).Distinct(StringComparer.Ordinal).ToArray();
+        if (sourceParents.Length != 1)
+        {
+            // A directory containing only empty files has no payload anchor.
+            // Walk up to a proven ancestor, then require a unique compatible
+            // retained source suffix; keep its actual names and casing.
+            string[] components = parent.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int depth = components.Length - 1; depth >= 0; depth--)
+            {
+                string ancestor = "/" + string.Join('/', components.Take(depth));
+                var evidence = matches.Values.Where(m => m.Entry.DataLength > 0 &&
+                    !string.IsNullOrWhiteSpace(m.SourceRelativePath) && MatchMethodTrustsRelativePath(m.MatchMethod))
+                    .Select(m => (Primary: SelectDicIsoPath(m.Entry).Trim('/').Split('/'),
+                        Source: NormalizeIsoPath(m.SourceRelativePath!).Trim('/').Split('/')))
+                    .Where(m => m.Primary.Length == m.Source.Length && m.Primary.Length > depth &&
+                        ("/" + string.Join('/', m.Primary.Take(depth))).Equals(ancestor, StringComparison.OrdinalIgnoreCase))
+                    .Select(m => "/" + string.Join('/', m.Source.Take(depth))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (evidence.Length != 1) continue;
+                string suffix = string.Join('/', components.Skip(depth));
+                var sameParent = sourceZeroPaths.Where(path =>
+                {
+                    string sourceParent = Parent(path);
+                    if (depth > 0 && !sourceParent.StartsWith(evidence[0] + "/", StringComparison.OrdinalIgnoreCase)) return false;
+                    string remainder = sourceParent[evidence[0].Length..].Trim('/');
+                    return SourceJolietPathMatchesPrimaryEntry("/" + remainder, "/" + suffix, leafIsFile: false);
+                }).Distinct(StringComparer.Ordinal).ToArray();
+                var retained = sameParent.Where(path => SourceJolietPathMatchesPrimaryEntry(
+                    "/" + path[(path.LastIndexOf('/') + 1)..],
+                    "/" + primaryPath[(primaryPath.LastIndexOf('/') + 1)..])).ToArray();
+                if (retained.Length == 1) return retained[0];
+                // Apply the existing unique residual identity rule to an
+                // empty-only child too, after its ancestor/suffix was proven.
+                if (zeroRecords == 1 && sameParent.Length == 1) return sameParent[0];
+            }
+            return null;
+        }
+        string[] candidates = sourceZeroPaths.Where(path => Parent(path).Equals(sourceParents[0], StringComparison.Ordinal)).ToArray();
+        string[] projected = candidates.Where(path => SourceJolietPathMatchesPrimaryEntry(path, primaryPath)).ToArray();
+        if (projected.Length == 1) return projected[0];
+        // A zero-byte file has no payload identity. A unique residual zero-byte
+        // record in a proven parent can still supply its source-relative name.
+        return zeroRecords == 1 && candidates.Length == 1 ? candidates[0] : null;
+    }
+
     internal static bool MatchedJolietPathCanBeUsed(
         string sourcePath,
         string isoPath,
@@ -1022,22 +1010,57 @@ public sealed partial class DicLogImportService
     // identity in the correct parent directory. They therefore also prove the recovered
     // source-relative pathname for Joliet synthesis, even when the primary ISO9660 short
     // alias bears no reversible textual relationship to the long filename.
+    internal static string RestoreLoggedLiteralTrailingDots(string candidatePath, string primaryPath)
+    {
+        string primaryLeaf = primaryPath.Replace('\\', '/').Split('/').Last();
+        string candidateLeaf = candidatePath.Replace('\\', '/').Split('/').Last();
+        return primaryLeaf.EndsWith('.') && !primaryLeaf.Contains('~') &&
+            candidateLeaf.Equals(primaryLeaf.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
+            ? candidatePath + primaryLeaf[primaryLeaf.TrimEnd('.').Length..] : candidatePath;
+    }
+
+    internal static IReadOnlySet<long> ReadZeroPrimaryIdentifierPaddingExtents(SkeletonInspectionResult inspection, CancellationToken token)
+    {
+        var metadata = ReadPrimaryDirectoryMetadata(inspection, token);
+        return inspection.Entries.Where(e => !e.IsSpecial && metadata.TryGetValue(e.Path, out var record) && record.IdentifierPadding == 0)
+            .Select(e => (long)e.ExtentLba).ToHashSet();
+    }
+
+    internal static int ReadUniformPrimaryZeroPadding(SkeletonInspectionResult inspection, CancellationToken token)
+    {
+        var metadata = ReadPrimaryDirectoryMetadata(inspection, token);
+        var tails = metadata.Values.SelectMany(m => new[] { m.SystemUse, m.SelfSystemUse, m.ParentLinkSystemUse })
+            .Where(bytes => bytes is { Length: > 0 }).Select(bytes => bytes!).ToArray();
+        if (tails.Length < 3 || tails.Any(bytes => bytes.Length > 32 || bytes.Any(b => b != 0)) ||
+            tails.Select(bytes => bytes.Length).Distinct().Count() != 1) return 0;
+        return tails[0].Length;
+    }
+
     internal static bool MatchMethodProvesJolietIdentity(string method)
-        => method.EndsWith(" + mapped Joliet pathname", StringComparison.OrdinalIgnoreCase) ||
+        => method.Equals(SkeletonResurrectionService.CompleteOpaqueParentMatchMethod, StringComparison.OrdinalIgnoreCase) ||
+           method.Equals(SkeletonResurrectionService.ProvenParentLiteralMatchMethod, StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("DIC whole-image hash-verified ambiguous source", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("Joliet collision alias -> DIC primary ISO9660 record + exact unique size", StringComparison.OrdinalIgnoreCase) ||
+           method.EndsWith(" + mapped Joliet pathname", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("Donor Joliet pathname -> DIC primary ISO9660 record + exact path+size", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("Same-directory exact size + unique DIC recording timestamp", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("Same-directory exact size + DIC-proven ordinal Joliet extent order", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("Same-directory exact size + DIC-proven local extent/name bracket", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("Same-directory exact size + DIC-proven numeric alias name rank", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals(SkeletonResurrectionService.ClosedLiteralAliasMatchMethod, StringComparison.OrdinalIgnoreCase) ||
+           method.Equals(SkeletonResurrectionService.CompleteTruncatedLiteralMatchMethod, StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("DIC-proven compacted collision family + exact sizes and timestamps", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("Same-directory unique zero-byte source identity + proven Joliet parent", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("Joliet Level-1 collision directory: source lexical rank -> DIC extent rank + exact per-pair size", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("Same-directory exact size + proven numeric alias identity across sibling extensions", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("DICSimulator WINDOWS_NT_HASHED_83_EXACT", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("DICSimulator WINDOWS_NT_HASHED_83_PATH_CHAIN_EXACT", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("DICSimulator PREFIX3_HEX_ORDINAL_PATH_CHAIN", StringComparison.OrdinalIgnoreCase) ||
+           method.Equals("DICSimulator NATIVE_WIDTH_HEX_ORDINAL_PATH_CHAIN", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("DICSimulator WINDOWS_NT_HASHED_83_FROM_PROVEN_DISC_PROFILE", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("DICSimulator PROVEN_PARENT_RESCAN_SIZE_TIMESTAMP", StringComparison.OrdinalIgnoreCase) ||
            method.Equals("DICSimulator PROVEN_PARENT_STRICT_ALIAS_SIZE_TIMESTAMP", StringComparison.OrdinalIgnoreCase) ||
-           method.Equals("DICSimulator RESIDUAL_MUTUAL_UNIQUE_SIZE_TIMESTAMP", StringComparison.OrdinalIgnoreCase) ||
-           method.Equals("DICSimulator ZERO_BASED_TERMINAL_ORDINAL_FAMILY", StringComparison.OrdinalIgnoreCase) ||
-           method.Equals("DICSimulator AFFINE_ALIAS_INDEX_FROM_PROVEN_FAMILY", StringComparison.OrdinalIgnoreCase) ||
-           method.Equals("DICSimulator LEXICAL_ALIAS_RANK_FROM_PROVEN_FAMILY", StringComparison.OrdinalIgnoreCase);
+           method.Equals("DICSimulator RESIDUAL_MUTUAL_UNIQUE_SIZE_TIMESTAMP", StringComparison.OrdinalIgnoreCase);
 
     private static bool MatchMethodTrustsCollisionAliasPath(string method)
         => method.Equals(
@@ -1081,6 +1104,10 @@ public sealed partial class DicLogImportService
 
         return false;
     }
+
+    internal static int CeQuadratBridgePayloadOffset(ReadOnlySpan<byte> sector)
+        => sector.Length < RawSectorSize ? -1 : sector[15] == 1 ? 16 :
+            sector[15] == 2 && (sector[18] & 0x20) == 0 && sector.Slice(16, 4).SequenceEqual(sector.Slice(20, 4)) ? 24 : -1;
 
     private static CeQuadratLinkTableContext? TryReadCeQuadratLinkTableContext(
         SkeletonInspectionResult inspection,
@@ -1138,9 +1165,8 @@ public sealed partial class DicLogImportService
         if (pathTableSize == 0 || primaryTypeLPathTableLba == 0 || pathTableSize > 1024 * 1024)
             return null;
 
-        // The private bridge occupies the complete reserved range between the
-        // descriptor terminator and primary Type-L path table. Most examples use
-        // one sector, but large directory trees prove that it can span two or more.
+        // The private bridge can span multiple sectors between the descriptor terminator and primary Type-L
+        // path table.
         long linkTableLba = terminatorLba + 1;
         long linkTableEndLba = primaryTypeLPathTableLba;
         long reservedSectorCount64 = linkTableEndLba - linkTableLba;
@@ -1159,6 +1185,7 @@ public sealed partial class DicLogImportService
         // original/donor-supplied bridge is even stronger evidence and is handled the
         // same way.
         byte[] existingLinkBytes = new byte[checked(reservedSectorCount * CookedSectorSize)];
+        bool mode2Bridge = false;
         for (int sectorIndex = 0; sectorIndex < reservedSectorCount; sectorIndex++)
         {
             long relativeLba = relativeLinkTableLba + sectorIndex;
@@ -1166,9 +1193,10 @@ public sealed partial class DicLogImportService
                 return null;
             stream.Position = relativeLba * RawSectorSize;
             ReadExactly(stream, sector, cancellationToken);
-            if (sector[15] != 1)
-                return null;
-            sector.AsSpan(16, CookedSectorSize).CopyTo(existingLinkBytes.AsSpan(sectorIndex * CookedSectorSize));
+            int userOffset = CeQuadratBridgePayloadOffset(sector);
+            if (userOffset < 0) return null;
+            mode2Bridge |= sector[15] == 2;
+            sector.AsSpan(userOffset, CookedSectorSize).CopyTo(existingLinkBytes.AsSpan(sectorIndex * CookedSectorSize));
         }
 
         ReadOnlySpan<byte> existingLinkPayload = existingLinkBytes;
@@ -1261,7 +1289,7 @@ public sealed partial class DicLogImportService
             !existingJolietByPrimary.Keys.ToHashSet().SetEquals(extents))
             return null;
 
-        return new CeQuadratLinkTableContext(linkTableLba, reservedSectorCount, extents, existingJolietByPrimary);
+        return new CeQuadratLinkTableContext(linkTableLba, reservedSectorCount, extents, existingJolietByPrimary, mode2Bridge);
     }
 
     private static bool IsCeQuadratPreparer(string value)
@@ -1273,7 +1301,7 @@ public sealed partial class DicLogImportService
         SkeletonInspectionResult inspection,
         CancellationToken cancellationToken)
     {
-        var result = new Dictionary<string, PrimaryDirectoryMetadata>(StringComparer.OrdinalIgnoreCase);
+        var result = new PrimaryDirectoryMetadataIndex();
 
         static byte[]? ReadSystemUse(ReadOnlySpan<byte> record, int identifierLength)
         {
@@ -1331,6 +1359,7 @@ public sealed partial class DicLogImportService
             PrimaryExtentLba: rootLba,
             PrimaryDataLength: rootLength,
             PrimaryPath: "/");
+        result.AddDirectory(rootLba, rootLba, result["/"]);
 
         var queue = new Queue<(string Path, long Lba, long Length)>();
         var seen = new HashSet<long>();
@@ -1361,6 +1390,7 @@ public sealed partial class DicLogImportService
 
             int limit = checked((int)Math.Min((long)bytes.Length, dirLength));
             int position = 0;
+            bool validSelf = false, validParent = false, validRecords = true;
             while (position < limit)
             {
                 int withinSector = position % CookedSectorSize;
@@ -1370,12 +1400,20 @@ public sealed partial class DicLogImportService
                     position += CookedSectorSize - withinSector;
                     continue;
                 }
-                if (recordLength < 34 || position + recordLength > limit)
+                if (recordLength < 34 || withinSector + recordLength > CookedSectorSize || position + recordLength > limit)
+                {
+                    validRecords = false;
                     break;
+                }
 
                 ReadOnlySpan<byte> record = bytes.AsSpan(position, recordLength);
                 byte flags = record[25];
                 int identifierLength = record[32];
+                uint recordExtent = BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(2, 4));
+                uint recordBytes = BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(10, 4));
+                bool consistentGeometry = recordExtent == BinaryPrimitives.ReadUInt32BigEndian(record.Slice(6, 4)) &&
+                    recordBytes == BinaryPrimitives.ReadUInt32BigEndian(record.Slice(14, 4));
+                validRecords &= consistentGeometry && identifierLength > 0 && 33 + identifierLength <= recordLength;
                 if (identifierLength > 0 && 33 + identifierLength <= recordLength)
                 {
                     ReadOnlySpan<byte> identifier = record.Slice(33, identifierLength);
@@ -1384,26 +1422,30 @@ public sealed partial class DicLogImportService
 
                     if (dot)
                     {
-                        // A directory has two distinct pieces of metadata: the entry visible
-                        // in its parent directory and its internal "." record. They are not
-                        // interchangeable. Project Eden, for example, gives DIRECTX80A a real
-                        // parent-visible timestamp but an intentionally zeroed "." timestamp.
+                        validSelf = consistentGeometry && recordExtent == dirLba && recordBytes == dirLength &&
+                            (flags & (byte)IsoDirectoryRecordFlags.Directory) != 0;
+                        // The parent entry and internal dot record can carry different timestamps. Preserve both, including a
+                        // zero timestamp.
                         DateTimeOffset ownTime = TryReadIsoDirectoryTimestamp(record.Slice(18, 7), out DateTimeOffset parsedOwnTime)
                             ? parsedOwnTime
-                            : result.TryGetValue(path, out PrimaryDirectoryMetadata? prior)
+                            : result.Directories.TryGetValue(dirLba, out PrimaryDirectoryMetadata? prior)
                                 ? prior.RecordingTime
                                 : new DateTimeOffset(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
                         byte[]? ownSystemUse = ReadSystemUse(record, identifierLength);
                         byte[] ownRawTime = record.Slice(18, 7).ToArray();
 
-                        if (result.TryGetValue(path, out PrimaryDirectoryMetadata? existing))
+                        if (result.Directories.TryGetValue(dirLba, out PrimaryDirectoryMetadata? existing))
                         {
-                            result[path] = existing with
+                            PrimaryDirectoryMetadata updated = existing with
                             {
                                 SelfRecordingTime = ownTime,
                                 SelfSystemUse = ownSystemUse,
-                                SelfRawRecordingTime = ownRawTime
+                                SelfRawRecordingTime = ownRawTime,
+                                SelfFlags = flags
                             };
+                            result.Directories[dirLba] = updated;
+                            if (result.TryGetValue(path, out var visible) && visible.PrimaryExtentLba == dirLba)
+                                result[path] = updated;
                         }
                         else
                         {
@@ -1414,33 +1456,44 @@ public sealed partial class DicLogImportService
                                 ownTime, ownSystemUse, ownRawTime,
                                 PrimaryExtentLba: dirLba,
                                 PrimaryDataLength: dirLength,
-                                PrimaryPath: path);
+                                PrimaryPath: path,
+                                SelfFlags: flags);
                         }
                     }
                     else if (dotdot)
                     {
+                        validParent = consistentGeometry && result.Parents.TryGetValue(dirLba, out long nativeParent) &&
+                            recordExtent == nativeParent && (flags & (byte)IsoDirectoryRecordFlags.Directory) != 0;
                         DateTimeOffset parentLinkTime = TryReadIsoDirectoryTimestamp(record.Slice(18, 7), out DateTimeOffset parsedParentLinkTime)
                             ? parsedParentLinkTime
-                            : result.TryGetValue(path, out PrimaryDirectoryMetadata? prior)
+                            : result.Directories.TryGetValue(dirLba, out PrimaryDirectoryMetadata? prior)
                                 ? prior.RecordingTime
                                 : new DateTimeOffset(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
                         byte[]? parentLinkSystemUse = ReadSystemUse(record, identifierLength);
                         byte[] parentLinkRawTime = record.Slice(18, 7).ToArray();
+                        uint parentLinkLength = BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(10, 4));
+                        long? loggedParentLength = parentLinkLength > 0 &&
+                            parentLinkLength == BinaryPrimitives.ReadUInt32BigEndian(record.Slice(14, 4)) ? parentLinkLength : null;
 
-                        if (result.TryGetValue(path, out PrimaryDirectoryMetadata? existing))
+                        if (result.Directories.TryGetValue(dirLba, out PrimaryDirectoryMetadata? existing))
                         {
-                            result[path] = existing with
+                            PrimaryDirectoryMetadata updated = existing with
                             {
                                 ParentLinkRecordingTime = parentLinkTime,
                                 ParentLinkSystemUse = parentLinkSystemUse,
-                                ParentLinkRawRecordingTime = parentLinkRawTime
+                                ParentLinkRawRecordingTime = parentLinkRawTime,
+                                ParentLinkFlags = flags,
+                                ParentLinkDataLength = loggedParentLength
                             };
+                            result.Directories[dirLba] = updated;
+                            if (result.TryGetValue(path, out var visible) && visible.PrimaryExtentLba == dirLba)
+                                result[path] = updated;
                         }
                     }
 
                     if ((flags & (byte)IsoDirectoryRecordFlags.Directory) != 0 && !dot && !dotdot)
                     {
-                        string name = Encoding.ASCII.GetString(identifier);
+                        string name = Encoding.Latin1.GetString(identifier);
                         name = Regex.Replace(name, @";\d+$", string.Empty);
                         string childPath = path == "/" ? "/" + name : path.TrimEnd('/') + "/" + name;
                         DateTimeOffset childTime = TryReadIsoDirectoryTimestamp(record.Slice(18, 7), out DateTimeOffset parsedChildTime)
@@ -1451,32 +1504,45 @@ public sealed partial class DicLogImportService
                         result[childPath] = new PrimaryDirectoryMetadata(
                             childTime, flags, ReadSystemUse(record, identifierLength), record.Slice(18, 7).ToArray(),
                             PrimaryExtentLba: childLba, PrimaryDataLength: childLength, PrimaryPath: childPath,
-                            PrimaryRecordOrder: position);
+                            PrimaryRecordOrder: position,
+                            IdentifierPadding: identifierLength % 2 == 0 && 33 + identifierLength < record.Length ? record[33 + identifierLength] : null);
+                        if (consistentGeometry)
+                            result.AddDirectory(childLba, dirLba, result[childPath]);
                         if (childLba > 0 && childLength > 0 && !seen.Contains(childLba))
                             queue.Enqueue((childPath, childLba, childLength));
                     }
                     else if (!dot && !dotdot)
                     {
-                        string name = Encoding.ASCII.GetString(identifier);
+                        string name = Encoding.Latin1.GetString(identifier);
                         name = Regex.Replace(name, @";\d+$", string.Empty);
                         string childPath = path == "/" ? "/" + name : path.TrimEnd('/') + "/" + name;
+                        if ((flags & (byte)IsoDirectoryRecordFlags.Associated) != 0)
+                            childPath = $"[Associated ISO records]/{childPath.TrimStart('/')} @LBA {BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(2, 4))}";
                         DateTimeOffset childTime = TryReadIsoDirectoryTimestamp(record.Slice(18, 7), out DateTimeOffset parsedChildTime)
                             ? parsedChildTime
                             : new DateTimeOffset(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
                         result[childPath] = new PrimaryDirectoryMetadata(
                             childTime, flags, ReadSystemUse(record, identifierLength), record.Slice(18, 7).ToArray(),
-                            PrimaryPath: childPath, PrimaryRecordOrder: position);
+                            PrimaryExtentLba: BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(2, 4)),
+                            PrimaryDataLength: BinaryPrimitives.ReadUInt32LittleEndian(record.Slice(10, 4)),
+                            PrimaryPath: childPath, PrimaryRecordOrder: position,
+                            IdentifierPadding: identifierLength % 2 == 0 && 33 + identifierLength < record.Length ? record[33 + identifierLength] : null,
+                            RawFileIdentifier: Encoding.Latin1.GetString(identifier));
+                        if (consistentGeometry && (flags & (byte)IsoDirectoryRecordFlags.Associated) == 0)
+                            result.AddFile(dirLba, name, result[childPath]);
                     }
                 }
 
                 position += recordLength;
             }
+            if (validSelf && validParent && validRecords)
+                result.CompleteDirectories.Add(dirLba);
         }
 
         return result;
     }
 
-    private static bool TryReadIsoDirectoryTimestamp(ReadOnlySpan<byte> source, out DateTimeOffset value)
+    internal static bool TryReadIsoDirectoryTimestamp(ReadOnlySpan<byte> source, out DateTimeOffset value)
     {
         value = default;
         if (source.Length < 7)
@@ -1872,14 +1938,15 @@ public sealed partial class DicLogImportService
     private static void PatchRawMetadataSectors(
         SkeletonInspectionResult inspection,
         IReadOnlyDictionary<long, byte[]> metadata,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<ImageBytePatch>? previewPatches = null)
     {
         byte[] sector = new byte[RawSectorSize];
         using var stream = new FileStream(
             inspection.SkeletonPath,
             FileMode.Open,
-            FileAccess.ReadWrite,
-            FileShare.None,
+            previewPatches is null ? FileAccess.ReadWrite : FileAccess.Read,
+            previewPatches is null ? FileShare.None : FileShare.Read,
             1024 * 1024,
             FileOptions.RandomAccess);
 
@@ -1895,7 +1962,14 @@ public sealed partial class DicLogImportService
             if (inspection.ImageKind == SkeletonImageKind.Cooked2048)
             {
                 stream.Position = sectorIndex * CookedSectorSize;
-                stream.Write(pair.Value, 0, pair.Value.Length);
+                if (previewPatches is null) stream.Write(pair.Value, 0, pair.Value.Length);
+                else
+                {
+                    var original = new byte[CookedSectorSize];
+                    ReadExactly(stream, original, cancellationToken);
+                    if (!original.AsSpan().SequenceEqual(pair.Value))
+                        previewPatches.Add(new ImageBytePatch(sectorIndex * CookedSectorSize, original, (byte[])pair.Value.Clone()));
+                }
                 continue;
             }
 
@@ -1904,6 +1978,7 @@ public sealed partial class DicLogImportService
 
             stream.Position = sectorIndex * RawSectorSize;
             ReadExactly(stream, sector, cancellationToken);
+            byte[]? originalSector = previewPatches is null ? null : (byte[])sector.Clone();
             byte logicalMode = (byte)(sector[15] & 0x03);
             if (logicalMode == 1)
             {
@@ -1935,11 +2010,15 @@ public sealed partial class DicLogImportService
                 sector.AsSpan(0, sector.Length));
 
             stream.Position = sectorIndex * RawSectorSize;
-            stream.Write(sector, 0, sector.Length);
+            if (previewPatches is null) stream.Write(sector, 0, sector.Length);
+            else if (!originalSector!.AsSpan().SequenceEqual(sector))
+                previewPatches.Add(new ImageBytePatch(sectorIndex * RawSectorSize, originalSector!, (byte[])sector.Clone()));
         }
 
-        stream.Flush(true);
+        if (previewPatches is null) stream.Flush(true);
     }
 
 
 }
+
+

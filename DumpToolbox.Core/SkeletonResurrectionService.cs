@@ -21,7 +21,8 @@ public enum SkeletonSpecialKind
     None,
     SystemArea,
     Gap,
-    UnmappedHashEntry
+    UnmappedHashEntry,
+    NeroProject
 }
 
 public enum SkeletonSourceKind
@@ -52,6 +53,11 @@ public sealed record SkeletonContentEntry(
     string? XaManifestPath = null,
     bool Sha1WasInferredFromZeroLength = false)
 {
+    /// <summary>Original ISO record length when restoration is bounded by the physical image.</summary>
+    public long? IsoDeclaredDataLength { get; init; }
+    // Redumper can list associated and normal records under the same path
+    // without identifying which hash belongs to each physical record.
+    public IReadOnlyList<string>? RedumperSha1Candidates { get; init; }
     public bool IsSpecial => SpecialKind != SkeletonSpecialKind.None;
     public bool IsEmpty =>
         string.Equals(Sha1, SkeletonResurrectionService.EmptySha1, StringComparison.OrdinalIgnoreCase) ||
@@ -87,11 +93,27 @@ public sealed record SkeletonInspectionResult(
     IReadOnlyList<DicSupplementaryDirectoryHint>? DicSupplementaryDirectoryHints = null,
     IReadOnlyList<DicHfsPartitionInspection>? DicHfsPartitions = null)
 {
+    /// <summary>EccEdc-proven 2336-byte fill bodies, including records whose header mode remains unknown.</summary>
+    public IReadOnlySet<long>? DicLoggedFill55ExceptHeaderLbas { get; init; }
+    // Operation-local complete fault captures confirmed by a whole-target raw
+    // proof. Kept separate from native evidence and raw payload layout mapping.
+    internal IReadOnlyDictionary<long, byte[]>? DicVerifiedLoggedRawSectors { get; init; }
+    /// <summary>24-byte headers from explicit, complete native EccEdc XA rows
+    /// in a bounded post-volume tail. No user payload is contained here.</summary>
+    public IReadOnlyDictionary<long, byte[]> DicNativePostVolumeXaHeaders { get; init; } = new Dictionary<long, byte[]>();
+    /// <summary>Explicit zero-XA headers at ordinary partial-file ends, indexed by
+    /// complete native physical record order. Contains no payload.</summary>
+    public IReadOnlyDictionary<long, byte[]> DicNativeZeroXaEofHeaders { get; init; } = new Dictionary<long, byte[]>();
+    /// <summary>Native raw-sector evidence without a recoverable filesystem; no file-based reconstruction is permitted.</summary>
+    public bool DicSectorOnlyImport { get; init; }
     /// <summary>
     /// Random-access skeleton used internally when <see cref="SkeletonPath"/> was a
     /// compressed stream or an archive. The selected path remains available for
     /// display, output naming, and companion-log lookup.
     /// </summary>
+    public IReadOnlyDictionary<long, byte[]> DicMode1ReservedOverrides { get; init; } = new Dictionary<long, byte[]>();
+    /// <summary>EccEdc proves upper Mode bits are present but does not print their values.</summary>
+    public IReadOnlySet<long> DicBlockIndicatorLbas { get; init; } = new HashSet<long>();
     public string? MaterializedSkeletonPath { get; init; }
     public string EffectiveSkeletonPath => MaterializedSkeletonPath ?? SkeletonPath;
     public string SkeletonInputFormat { get; init; } = "uncompressed skeleton";
@@ -99,9 +121,11 @@ public sealed record SkeletonInspectionResult(
     public IReadOnlyList<string> FilesMissingFromHashManifest { get; init; } = Array.Empty<string>();
     public int MissingHashEntryCount => FilesMissingFromHashManifest.Count;
     public IReadOnlyList<string> EmptyFilesWithInferredSha1 { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> InspectionWarnings { get; init; } = Array.Empty<string>();
     public NeroSystemAreaRecoveryInfo? NeroSystemAreaRecovery { get; init; }
     public KnownSystemAreaRecoveryInfo? KnownSystemAreaRecovery { get; init; }
     public IReadOnlyList<string> NeroNriWarnings { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<NeroNriPayloadRequirement> DicNeroProjects { get; init; } = Array.Empty<NeroNriPayloadRequirement>();
     public IReadOnlyList<KnownGapRecoveryInfo> KnownGapRecoveries { get; init; } = Array.Empty<KnownGapRecoveryInfo>();
     public IReadOnlyList<GapSubchannelEvidence> GapSubchannelEvidence { get; init; } = Array.Empty<GapSubchannelEvidence>();
     public IReadOnlyList<string> SubchannelEvidenceWarnings { get; init; } = Array.Empty<string>();
@@ -398,7 +422,7 @@ public sealed partial class SkeletonResurrectionService
     }
 
     internal sealed record HashManifestEntry(string Sha1, string Path);
-    private sealed record IsoFileExtent(string Path, uint Lba, uint Length, IReadOnlyList<SkeletonSourceImageExtent>? Extents = null)
+    private sealed record IsoFileExtent(string Path, uint Lba, uint Length, IReadOnlyList<SkeletonSourceImageExtent>? Extents = null, byte Flags = 0)
     {
         public IReadOnlyList<SkeletonSourceImageExtent> LogicalExtents => Extents is { Count: > 0 }
             ? Extents
@@ -464,6 +488,9 @@ public sealed partial class SkeletonResurrectionService
         public string? XaSha1 { get; set; }
         public string? ManifestPath { get; set; }
         public string? XaManifestPath { get; set; }
+        public string? IsoOriginalPath { get; set; }
+        public byte IsoFileFlags { get; set; }
+        public IReadOnlyList<string>? RedumperSha1Candidates { get; set; }
         public bool Sha1WasInferredFromZeroLength { get; set; }
         public SkeletonSpecialKind SpecialKind { get; }
         public bool CanRestore { get; }
@@ -478,9 +505,12 @@ public sealed partial class SkeletonResurrectionService
         public SkeletonContentEntry ToEntry() => new(
             Path, ExtentLba, DataLength, Sha1, XaSha1, SpecialKind, CanRestore,
             AlternateIsoRecords: _alternateIsoRecords.Count == 0 ? null : _alternateIsoRecords.ToArray(),
+            IsoOriginalPath: IsoOriginalPath,
+            IsoFileFlags: IsoFileFlags,
             ManifestPath: ManifestPath,
             XaManifestPath: XaManifestPath,
-            Sha1WasInferredFromZeroLength: Sha1WasInferredFromZeroLength);
+            Sha1WasInferredFromZeroLength: Sha1WasInferredFromZeroLength)
+            { RedumperSha1Candidates = RedumperSha1Candidates };
     }
 
     private sealed class SkeletonImageReader : IAsyncDisposable

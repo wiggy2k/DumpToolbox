@@ -8,6 +8,23 @@ namespace DumpToolbox.Core;
 
 public sealed partial class DicLogImportService
 {
+    internal static IEnumerable<string> ReadVolumeDescriptionLines(string path)
+    {
+        // Older DIC logs write primary identifiers as single-byte text. Detect
+        // invalid UTF-8 before reading so those bytes do not become U+FFFD.
+        byte[] bytes = File.ReadAllBytes(path);
+        Encoding encoding;
+        try
+        {
+            encoding = new UTF8Encoding(false, true);
+            encoding.GetCharCount(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            encoding = Encoding.Latin1;
+        }
+        return File.ReadLines(path, encoding);
+    }
     private static void ReadExactly(Stream stream, byte[] buffer, CancellationToken cancellationToken)
     {
         int offset = 0;
@@ -34,6 +51,7 @@ public sealed partial class DicLogImportService
         long? primaryPathTableLba = null;
         long primaryPathTableSize = 0;
         var primaryPathTableRecords = new List<DicPathTableRecord>();
+        var primaryPathTablePaddingEnds = new List<int>();
         long supplementaryPathTableSize = 0;
         var supplementaryPathTableLocations = new HashSet<long>();
         var supplementaryPathTableRecords = new List<DicPathTableRecord>();
@@ -57,7 +75,7 @@ public sealed partial class DicLogImportService
             if (currentPathTableRecord is null)
                 return;
 
-            if (currentPathTableRecord.IdentifierLength >= 0 &&
+            if (currentPathTableRecord.IdentifierLength > 0 &&
                 currentPathTableRecord.ExtentLba >= 0 &&
                 currentPathTableRecord.ParentDirectoryNumber >= 0)
             {
@@ -69,7 +87,7 @@ public sealed partial class DicLogImportService
                 }
                 else
                 {
-                    identifier = Encoding.ASCII.GetBytes(currentPathTableRecord.Identifier ?? string.Empty);
+                    identifier = Encoding.Latin1.GetBytes(currentPathTableRecord.Identifier ?? string.Empty);
                     if (identifier.Length != currentPathTableRecord.IdentifierLength)
                         Array.Resize(ref identifier, currentPathTableRecord.IdentifierLength);
                 }
@@ -95,7 +113,7 @@ public sealed partial class DicLogImportService
                 }
                 else
                 {
-                    string identifierText = Encoding.ASCII.GetString(identifier).TrimEnd('\0');
+                    string identifierText = Encoding.Latin1.GetString(identifier).TrimEnd('\0');
                     if (!primaryDirectoryPathByNumber.TryGetValue(
                             currentPathTableRecord.ParentDirectoryNumber,
                             out string? parentPath))
@@ -185,7 +203,7 @@ public sealed partial class DicLogImportService
             if (current is null)
                 return;
 
-            if (current.Include && current.ExtentLba >= 0 && current.DataLength >= 0)
+            if (current.Include && current.ExtentLba >= 0 && current.DataLength >= 0 && current.FileIdentifierLength != 0)
             {
                 if ((current.Flags & IsoDirectoryRecordFlags.Directory) != 0)
                 {
@@ -202,7 +220,7 @@ public sealed partial class DicLogImportService
                     }
 
                     string directoryPath;
-                    if (!string.IsNullOrWhiteSpace(current.FullPath))
+                    if (!string.IsNullOrWhiteSpace(current.FullPath) && NormalizeIsoPath(current.FullPath) != "/")
                     {
                         directoryPath = NormalizeIsoPath(current.FullPath);
                     }
@@ -246,7 +264,7 @@ public sealed partial class DicLogImportService
                 else
                 {
                     string resolvedPath = string.Empty;
-                    if (!string.IsNullOrWhiteSpace(current.FullPath))
+                    if (!string.IsNullOrWhiteSpace(current.FullPath) && NormalizeIsoPath(current.FullPath) != "/")
                     {
                         resolvedPath = NormalizeIsoPath(current.FullPath);
                     }
@@ -277,14 +295,14 @@ public sealed partial class DicLogImportService
                             current.InterleaveGapSize,
                             RecordingTime: current.RecordingTime,
                             Flags: current.Flags,
-                            Sequence: fileRecordSequence++));
+                            Sequence: fileRecordSequence++) { RawFileIdentifier = current.FileIdentifier });
                     }
                 }
             }
             current = null;
         }
 
-        foreach (string rawLine in File.ReadLines(path))
+        foreach (string rawLine in ReadVolumeDescriptionLines(path))
         {
             cancellationToken.ThrowIfCancellationRequested();
             string line = rawLine.TrimEnd();
@@ -430,6 +448,7 @@ public sealed partial class DicLogImportService
                 if (TryLongValue(line, "Length of Directory Identifier:", out long identifierLength))
                 {
                     FlushPathTableRecord();
+                    if (identifierLength == 0) primaryPathTablePaddingEnds.Add(primaryPathTableRecords.Count);
                     currentPathTableRecord = new DicPathTableRecordBuilder
                     {
                         IdentifierLength = checked((int)identifierLength)
@@ -484,6 +503,7 @@ public sealed partial class DicLogImportService
             else if (TryLongValue(line, "File Flags:", out long flags)) current.Flags = (IsoDirectoryRecordFlags)(byte)flags;
             else if (TryLongValue(line, "File Unit Size:", out long fileUnit)) current.FileUnitSize = (int)fileUnit;
             else if (TryLongValue(line, "Interleave Gap Size:", out long gap)) current.InterleaveGapSize = (int)gap;
+            else if (TryLongValue(line, "Length of File Identifier:", out long fileIdentifierLength)) current.FileIdentifierLength = checked((int)fileIdentifierLength);
             else if (TryValue(line, "File Identifier:", out string fileIdentifier)) current.FileIdentifier = fileIdentifier;
             else if (TryValue(line, "FullPath:", out string fullPath)) current.FullPath = fullPath.Trim();
         }
@@ -491,11 +511,45 @@ public sealed partial class DicLogImportService
         FlushSupplementaryPathTableRecord();
         FlushRecord();
 
+        // DIC may revisit the same primary path table after finding a copied
+        // descriptor in another track. The declared byte length and identical
+        // complete record cycles prove which records belong to one table.
+        long prefixBytes = 0;
+        int prefixCount = 0;
+        while (prefixCount < primaryPathTableRecords.Count && prefixBytes < primaryPathTableSize)
+        {
+            // A repeated root starts another logged copy even when the declared
+            // table length includes padding beyond its encoded records.
+            if (prefixCount > 0 && primaryPathTablePaddingEnds.Contains(prefixCount) && primaryPathTableRecords[0].Identifier.AsSpan().SequenceEqual(new byte[] { 0 }) &&
+                primaryPathTableRecords[0].ParentDirectoryNumber == 1 &&
+                primaryPathTableRecords[prefixCount].Identifier.AsSpan().SequenceEqual(new byte[] { 0 }) &&
+                primaryPathTableRecords[prefixCount].ParentDirectoryNumber == 1 &&
+                primaryPathTableRecords[prefixCount].ExtentLba == primaryPathTableRecords[0].ExtentLba)
+                break;
+            int length = primaryPathTableRecords[prefixCount++].Identifier.Length;
+            prefixBytes += 8 + length + (length & 1);
+        }
+        bool completePaddedCopies = prefixCount > 0 && primaryPathTableRecords.Count % prefixCount == 0 &&
+            primaryPathTablePaddingEnds.Count == primaryPathTableRecords.Count / prefixCount &&
+            primaryPathTablePaddingEnds.Select((end, index) => end == (index + 1) * prefixCount).All(equal => equal);
+        if (primaryPathTableSize > 0 && (prefixBytes == primaryPathTableSize || completePaddedCopies && prefixBytes < primaryPathTableSize) &&
+            DivideRoundUp(prefixBytes, CookedSectorSize) == DivideRoundUp(primaryPathTableSize, CookedSectorSize) && prefixCount > 0 &&
+            prefixCount < primaryPathTableRecords.Count && primaryPathTableRecords.Count % prefixCount == 0 &&
+            primaryPathTableRecords.Select((record, index) =>
+            {
+                var first = primaryPathTableRecords[index % prefixCount];
+                return record.IdentifierLength == first.IdentifierLength &&
+                    record.ExtendedAttributeLength == first.ExtendedAttributeLength && record.ExtentLba == first.ExtentLba &&
+                    record.ParentDirectoryNumber == first.ParentDirectoryNumber && record.Identifier.AsSpan().SequenceEqual(first.Identifier);
+            }).All(equal => equal))
+            primaryPathTableRecords = primaryPathTableRecords.Take(prefixCount).ToList();
+
         // Only the primary ISO9660 directory records are retained. If the same extent
         // is deliberately referenced by multiple ISO9660 paths, keep those paths as
         // aliases, but never import supplementary/Joliet names into the recovery model.
         DicFileRecord[] files = records
-            .GroupBy(r => (r.ExtentLba, r.DataLength, Associated: (r.Flags & IsoDirectoryRecordFlags.Associated) != 0))
+            .GroupBy(r => (r.ExtentLba, r.DataLength, Associated: (r.Flags & IsoDirectoryRecordFlags.Associated) != 0,
+                EmptyName: r.DataLength == 0 ? r.Path.ToUpperInvariant() : string.Empty))
             .Select(group =>
             {
                 DicFileRecord preferred = group
@@ -668,6 +722,14 @@ public sealed partial class DicLogImportService
         return result;
     }
 
+    internal static (string Crc32, string Md5, string Sha1)? ReadRawDatHashesForLength(string path, long bytes, CancellationToken token)
+    {
+        if (bytes <= 0 || bytes % RawSectorSize != 0) return null;
+        var info = TryParseDatImageInfo(path, bytes / RawSectorSize, token);
+        return info is { SectorSize: RawSectorSize } && info.Size == bytes
+            ? (info.Crc32, info.Md5, info.Sha1) : null;
+    }
+
     private static DicDatImageInfo? TryParseDatImageInfo(string path, long minimumSectorCount, CancellationToken cancellationToken)
     {
         var candidates = new List<DicDatImageInfo>();
@@ -721,6 +783,9 @@ public sealed partial class DicLogImportService
     }
 
     private static DicEccEdcParseResult ParseEccEdc(string path, CancellationToken cancellationToken)
+        => ParseEccEdcWithDataBoundary(path, cancellationToken, null);
+
+    private static DicEccEdcParseResult ParseEccEdcWithDataBoundary(string path, CancellationToken cancellationToken, long? nativeDataStart)
     {
         var layouts = new Dictionary<long, DicSectorLayout>();
         var eccErrorReportedLbas = new List<long>();
@@ -740,6 +805,7 @@ public sealed partial class DicLogImportService
         SummaryListKind summaryList = SummaryListKind.None;
         long physicalSector = 0;
         bool sectorStreamTrusted = true;
+        bool previousWasAudio = false, dataStartAnchored = false;
 
         List<long>? ActiveSummaryOutput() => summaryList switch
         {
@@ -981,6 +1047,19 @@ public sealed partial class DicLogImportService
                 line.Contains("User data vs. ecc/edc doesn't match", StringComparison.OrdinalIgnoreCase) ||
                 line.Contains("User data doesn't match the expected ECC/EDC", StringComparison.OrdinalIgnoreCase);
 
+            // Enhanced/multisession logs can omit the unrecorded interval between
+            // audio and data. Only the CUE/disc + exact track DAT boundary may
+            // advance the physical ordinal; arbitrary header jumps still cannot.
+            if (!dataStartAnchored && nativeDataStart is long start && reportedLba == start &&
+                physicalSector <= start && (physicalSector == 0 || previousWasAudio) && mode is 1 or 2 &&
+                !invalidSync && !zeroSync && !badMsf && !blockIndicators && !perSectorEccMismatch &&
+                !invalidModeMatch.Success && rawHeaderOverride is { Length: >= 3 } &&
+                TryBuildCanonicalMsf(start) is { } expectedMsf && rawHeaderOverride.AsSpan(0, 3).SequenceEqual(expectedMsf))
+            {
+                physicalSector = start;
+                dataStartAnchored = true;
+            }
+
             layouts[physicalSector] = new DicSectorLayout(
                 mode,
                 form,
@@ -1001,9 +1080,18 @@ public sealed partial class DicLogImportService
                 HasMissingMsf: !isAudio && !msfMatch.Success,
                 HasInvalidMode: invalidModeMatch.Success,
                 HasEccMismatch: perSectorEccMismatch,
-                HasExplicitFill55: explicitFill55);
+                HasExplicitFill55: explicitFill55)
+            {
+                Mode1ReservedBytes = mode == 1 ? ParseMode1ReservedBytes(line) : null,
+                HasExplicitNativeXaFields = mode == 2 && !(form == 1 && noEdc) && msfMatch.Success &&
+                    !line.Contains("Subheader isn't same", StringComparison.OrdinalIgnoreCase) &&
+                    (!modeMatch.Groups["form"].Success || int.Parse(modeMatch.Groups["form"].Value, CultureInfo.InvariantCulture) == form) &&
+                    FileNumberRegex.IsMatch(line) && ChannelNumberRegex.IsMatch(line) &&
+                    submodeMatch.Success && CodingInfoRegex.IsMatch(line)
+            };
 
             physicalSector++;
+            previousWasAudio = isAudio;
         }
 
         List<long> eccErrorPhysical = MapReportedSummaryLbasToPhysical(
@@ -1134,12 +1222,8 @@ public sealed partial class DicLogImportService
                 group => group.Key,
                 group => new Queue<long>(group.Select(pair => pair.Key).OrderBy(v => v)));
 
-        // Some historical EccEdc summaries describe an anomaly that is not repeated
-        // on the corresponding per-sector line (Warcraft II is the important example:
-        // 68,736 Q-ECC faults exist only in the final summary). Other protections such
-        // as SmartE deliberately repeat one reported/header LBA across several physical
-        // anomalous sectors. Keep a second reported-LBA queue containing only records
-        // that visibly exhibit the requested anomaly so those are always preferred.
+        // An EccEdc summary can report faults absent from individual records. Several physical sectors may
+        // also report the same LBA. Prefer records that explicitly show the requested anomaly.
         Dictionary<long, Queue<long>>? matchingByReported = directPhysicalPredicate is null
             ? null
             : layouts
@@ -1196,10 +1280,8 @@ public sealed partial class DicLogImportService
                 continue;
             }
 
-            // Third choice: historical summary-only anomalies. If no per-sector record
-            // carrying this reported LBA visibly has the anomaly, allow the exact
-            // physical/report match. This restores the v0.7.11 Warcraft behaviour while
-            // retaining the SmartE protection above.
+            // For summary-only anomalies, allow an exact physical and reported LBA match if no record at this LBA
+            // shows the fault.
             if (value >= 0 &&
                 layouts.TryGetValue(value, out direct) &&
                 !used.Contains(value) &&
@@ -1474,6 +1556,14 @@ public sealed partial class DicLogImportService
                 continue;
             }
 
+            if (line.StartsWith("==========", StringComparison.Ordinal))
+            {
+                FlushCapture();
+                inOffsetCheck = false;
+                currentSet = null;
+                continue;
+            }
+
             if (currentCapture is null)
                 continue;
 
@@ -1694,6 +1784,17 @@ public sealed partial class DicLogImportService
                               parsedLba >= 16
                     ? parsedLba
                     : null;
+                continue;
+            }
+
+            // Older logs end offset captures with a named section heading rather
+            // than another OpCode heading (for example Check Volume Descriptor).
+            if (line.StartsWith("==========", StringComparison.Ordinal))
+            {
+                // Last Sector is a raw capture, parsed independently. It must
+                // never be mistaken for a 2048-byte filesystem metadata dump.
+                inOffsetCheck = line.Contains("Last Sector", StringComparison.OrdinalIgnoreCase);
+                dumpBaseLba = null;
                 continue;
             }
 

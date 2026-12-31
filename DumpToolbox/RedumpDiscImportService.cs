@@ -11,11 +11,14 @@ internal sealed record RedumpDiscImportResult(
     string DiscTitle,
     string TargetText,
     string? CuePath,
-    int TargetCount);
+    int TargetCount)
+{
+    public DumpToolbox.Core.IsoPvdDateEvidence? PvdDates { get; init; }
+}
 
 /// <summary>
 /// Imports the public Redump disc page for FindCRCs and Audio recovery. This intentionally parses
-/// only the stable Files table and downloads Redump's own CUE when available;
+/// the Files table, exact PVD date bytes and Redump's own CUE when available;
 /// it does not depend on authenticated/private Redump APIs.
 /// </summary>
 internal static partial class RedumpDiscImportService
@@ -50,7 +53,7 @@ internal static partial class RedumpDiscImportService
     public static async Task<RedumpDiscImportResult> ImportAsync(int discId, CancellationToken cancellationToken = default)
     {
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DumpToolbox", "0.8.113"));
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DumpToolbox", App.VersionText));
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("(+https://redump.info/)"));
 
         string pageUrl = $"https://redump.info/disc/{discId}/";
@@ -140,7 +143,8 @@ internal static partial class RedumpDiscImportService
             cuePath = null;
         }
 
-        return new RedumpDiscImportResult(discId, title, text.ToString().TrimEnd(), cuePath, selected.Count);
+        return new RedumpDiscImportResult(discId, title, text.ToString().TrimEnd(), cuePath, selected.Count)
+        { PvdDates = DumpToolbox.Core.IsoPvdDateEvidence.FromRedumpHtml(html, pageUrl) };
     }
 
     private static string DecodeCell(string html)

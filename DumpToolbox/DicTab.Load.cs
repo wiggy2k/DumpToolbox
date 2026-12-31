@@ -26,7 +26,10 @@ public partial class MainWindow
         try
         {
             ClearDicLog();
-            _dicTreeRoots.Clear();
+            _dicMatchedTreeRoots.Clear();
+            _dicOutstandingTreeRoots.Clear();
+            DicMatchedTreeHeading.Text = "Have / ready — 0";
+            DicOutstandingTreeHeading.Text = "Need / unknown — 0 needed, 0 unknown";
             _dicNodes.Clear();
             _dicMatches = new Dictionary<string, SkeletonSourceMatch>(StringComparer.OrdinalIgnoreCase);
             _dicAppliedEntries.Clear();
@@ -157,6 +160,8 @@ public partial class MainWindow
                                            (resumedWorkingImage && state.DonorRequirementsSatisfied);
 
             _dicInspection = inspection;
+            if (DicPlextorC2RecoveryService.GetMissingBitmapPath(inspection) is string missingBitmap)
+                AppendDicLog("ERROR: " + DicPlextorC2RecoveryService.MissingBitmapMessage(missingBitmap));
             _dicCoverageAudit = result.CoverageAudit;
             DicLogPathBox.Text = selectedLogLocation;
             string? savedDonorPath = state.LastDonorImagePath;
@@ -324,12 +329,16 @@ public partial class MainWindow
                 string donorExamples = string.Join("; ", mandatoryRequirements
                     .Take(4)
                     .Select(requirement => $"{requirement.Path}: {requirement.Reason}"));
-                AppendDicLog($"WARNING: {donorRequirementCount:N0} ISO 9660 byte region(s) are not available from ordinary extracted files and require an exact same-disc ISO/BIN donor.");
+                AppendDicLog(mandatoryRequirements.All(requirement => requirement.Reason == "duplicate non-associated ISO pathname")
+                    ? $"WARNING: {donorRequirementCount:N0} ISO file records share short filenames. Complete ordinary-file candidates can be tested against all target hashes; an exact donor remains available."
+                    : $"WARNING: {donorRequirementCount:N0} ISO 9660 byte region(s) are not available from ordinary extracted files and require an exact same-disc ISO/BIN donor.");
                 if (!string.IsNullOrWhiteSpace(donorExamples))
                     AppendDicLog($"Mandatory donor examples: {donorExamples}");
                 AppendDicLog(_dicDonorRequirementsSatisfied
                     ? "Mandatory ISO9660 donor requirement is already satisfied by the resumed/saved working image."
-                    : "Resurrection is blocked until a matching donor ISO/BIN is scanned successfully.");
+                    : mandatoryRequirements.All(requirement => requirement.Reason == "duplicate non-associated ISO pathname")
+                        ? "Select and match a complete source folder to try a hash-verified duplicate-record recovery, or scan an exact donor."
+                        : "Resurrection is blocked until a matching donor ISO/BIN is scanned successfully.");
             }
             AppendDicLog($"Persistent recovery state: {_dicStatePath}");
             if (stateLoad.Matches.Count > 0 || _dicAppliedEntries.Count > 0)
@@ -371,7 +380,11 @@ public partial class MainWindow
                     .Take(4)
                     .Select(requirement => $"{requirement.Path}: {requirement.Reason}"));
                 await ShowMessageAsync(
-                    "DumpToolbox — DIC — donor required",
+                    mandatoryRequirements.All(requirement => requirement.Reason == "duplicate non-associated ISO pathname")
+                        ? "DumpToolbox — DIC — duplicate file records" : "DumpToolbox — DIC — donor required",
+                    mandatoryRequirements.All(requirement => requirement.Reason == "duplicate non-associated ISO pathname")
+                    ? "Some ISO file records share the same short filename. Select a complete source folder to try a rebuild verified against every supplied target hash, or scan an exact same-disc ISO/BIN donor."
+                    :
                     $"This disc contains {donorRequirementCount:N0} ISO 9660 byte region(s) that cannot be reconstructed from ordinary extracted files. " +
                     "This is now limited mainly to Extended Attribute Record blocks or multiple non-associated ISO records that collapse to the same mounted pathname. Associated File payloads can instead be supplied by a manifest-aware folder created with Other Tools → ISO Extractor. " +
                     $"Detected: {donorReasons}. " +

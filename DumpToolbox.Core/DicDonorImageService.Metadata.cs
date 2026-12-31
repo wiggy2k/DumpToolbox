@@ -11,11 +11,20 @@ public sealed partial class DicDonorImageService
         DonorImageReader donor,
         IReadOnlyCollection<long> metadataLbas,
         SkeletonInspectionResult inspection,
+        ICollection<string> warnings,
         IProgress<DicDonorProgress>? progress,
         CancellationToken cancellationToken)
     {
         if (!File.Exists(targetRawImagePath))
             throw new FileNotFoundException("DIC synthetic skeleton not found.", targetRawImagePath);
+
+        // PVD equality admits a metadata donor; it does not prove every directory
+        // byte matches the dumped disc. Reapply actual logged bytes even when a
+        // previous donor pass has already changed the skeleton. Partial captures
+        // protect only their known bytes; the donor may still fill the rest.
+        var logged = DicLogImportService.ReadFillEvidence(inspection, cancellationToken);
+        long conflictingBytes = 0;
+        int conflictingSectors = 0;
 
         await using var target = new FileStream(
             targetRawImagePath,
@@ -47,6 +56,18 @@ public sealed partial class DicDonorImageService
             catch
             {
                 continue;
+            }
+
+            if (logged.TryGetValue(lba, out var evidence))
+            {
+                int conflicts = 0;
+                for (int i = 0; i < Math.Min(CookedSectorSize, payload.Length); i++)
+                {
+                    if (!evidence.Known[i]) continue;
+                    if (payload[i] != evidence.Data[i]) conflicts++;
+                    payload[i] = evidence.Data[i];
+                }
+                if (conflicts > 0) { conflictingBytes += conflicts; conflictingSectors++; }
             }
 
             if (inspection.ImageKind == SkeletonImageKind.Cooked2048)
@@ -97,6 +118,8 @@ public sealed partial class DicDonorImageService
         }
 
         await target.FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (conflictingBytes > 0)
+            warnings.Add($"Donor metadata disagreed with {conflictingBytes:N0} logged DIC byte(s) in {conflictingSectors:N0} sector(s). The logged values were restored; matching volume descriptors do not prove identical directory metadata.");
         return applied;
     }
 

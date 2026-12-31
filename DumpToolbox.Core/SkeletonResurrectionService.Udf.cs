@@ -15,7 +15,7 @@ public sealed partial class SkeletonResurrectionService
         var expected = new Dictionary<string, List<(SkeletonContentEntry Entry, bool Xa)>>(StringComparer.OrdinalIgnoreCase);
         foreach (SkeletonContentEntry entry in inspection.Entries.Where(entry => entry.CanRestore && !entry.IsEmpty))
         {
-            if (IsSha1(entry.Sha1)) AddExpected(expected, entry.Sha1!, entry, false);
+            AddRedumperFileHashes(expected, entry);
             if (IsSha1(entry.XaSha1)) AddExpected(expected, entry.XaSha1!, entry, true);
         }
 

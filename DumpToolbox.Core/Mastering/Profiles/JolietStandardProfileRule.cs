@@ -12,7 +12,7 @@ internal static class JolietStandardProfileRule
         builder.AddName("Joliet UCS-2");
         builder.JolietRecordOrdering = JolietRecordOrdering.CaseSensitiveUcs2Identifier;
         builder.JolietPathTableOrdering = JolietPathTableOrdering.CaseSensitiveUcs2Identifier;
-        builder.AddRule($"SVD escape sequence '{evidence.JolietEscapeSequence}' declares big-endian UCS-2 ordering");
+        builder.AddRule($"SVD escape sequence '{evidence.JolietEscapeSequence}' declares big-endian UCS-2 names; case-sensitive sorting is the generic fallback");
         return true;
     }
 }

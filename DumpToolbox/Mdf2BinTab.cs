@@ -190,19 +190,22 @@ public partial class MainWindow
             Mdf2BinProgressBar.Value = 0;
             Mdf2BinProgressText.Text = "Analysing...";
 
-            Mdf2BinInspection inspection = await _mdf2BinService.AnalyzeAsync(mds, mdf, _mdf2BinCts.Token);
-            _mdf2BinInspection = inspection;
-            ApplyMdf2BinInspection(inspection);
-            Mdf2BinMdfBox.Text = inspection.MdfPath;
-
-            AppendMdf2BinLog($"MDS: {inspection.MdsPath}");
-            AppendMdf2BinLog($"MDF: {inspection.MdfPath}");
-            AppendMdf2BinLog($"Descriptor: MDS {inspection.VersionMajor}.{inspection.VersionMinor}; {inspection.MediumType}; {inspection.SessionCount} session(s); {inspection.Tracks.Count} track(s).");
-            foreach (string warning in inspection.Warnings)
-                AppendMdf2BinLog($"WARNING: {warning}");
-
-            var stopwatch = Stopwatch.StartNew();
+            var stopwatch = new Stopwatch();
             long lastLogged = -1;
+            void OnInspected(Mdf2BinInspection inspection)
+            {
+                _mdf2BinInspection = inspection;
+                ApplyMdf2BinInspection(inspection);
+                Mdf2BinMdfBox.Text = inspection.MdfPath;
+
+                AppendMdf2BinLog($"MDS: {inspection.MdsPath}");
+                AppendMdf2BinLog($"MDF: {inspection.MdfPath}");
+                AppendMdf2BinLog($"Descriptor: MDS {inspection.VersionMajor}.{inspection.VersionMinor}; {inspection.MediumType}; {inspection.SessionCount} session(s); {inspection.Tracks.Count} track(s).");
+                foreach (string warning in inspection.Warnings)
+                    AppendMdf2BinLog($"WARNING: {warning}");
+                stopwatch.Start();
+            }
+            var converter = new Mdf2BinService { InspectionCompleted = OnInspected };
             var progress = new Progress<Mdf2BinProgress>(p =>
             {
                 Mdf2BinProgressBar.Value = p.Fraction * 100;
@@ -220,7 +223,7 @@ public partial class MainWindow
             });
 
             var activity = new Progress<string>(AppendMdf2BinLog);
-            Mdf2BinResult result = await _mdf2BinService.ConvertAsync(
+            Mdf2BinResult result = await converter.ConvertAsync(
                 mds,
                 mdf,
                 outputBin,

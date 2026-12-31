@@ -33,6 +33,29 @@ public sealed class CeQuadratFooterTests
     public void ExtendedBinaryPayloadUsesKnownFieldsAndChecksum()
         => AssertBinaryPayload(CeQuadratBinaryFooterVariant.Extended, 0x01f0de35u, 1u, 0x004470f6u);
 
+    [Fact]
+    public void HistoricalD454TemplateUsesItsOwnFieldsAndDerivedChecksum()
+        => AssertBinaryPayload(CeQuadratBinaryFooterVariant.ExtendedD454, 0x01f0d454u, 1u, 0x00436e96u);
+
+    [Fact]
+    public void Historical3C38TemplateUsesItsOwnFieldsAndDerivedChecksum()
+        => AssertBinaryPayload(CeQuadratBinaryFooterVariant.Extended3C38, 0x01f03c38u, 1u, 0x004371d6u);
+
+    [Theory]
+    [InlineData(DicCeQuadratFooterLayout.TextAtPenultimateWithExtendedD454BinaryFinal)]
+    [InlineData(DicCeQuadratFooterLayout.TextAtPenultimateWithExtended3C38BinaryFinal)]
+    public void HistoricalTemplatesRegenerateAddressesAndRejectAChangedChecksum(DicCeQuadratFooterLayout layout)
+    {
+        var source = DicDonorImageService.BuildCeQuadratFooterLayout(layout, 998, 999);
+        Assert.Equal(layout, DicDonorImageService.IdentifyCeQuadratFooterLayout(source.Penultimate, source.Final, 998, 999));
+        Assert.Null(DicDonorImageService.IdentifyCeQuadratFooterLayout(source.Penultimate, source.Final, 1998, 1999));
+        var target = DicDonorImageService.BuildCeQuadratFooterLayout(layout, 1998, 1999);
+        Assert.Equal(1999u, BinaryPrimitives.ReadUInt32LittleEndian(target.Final.AsSpan(12)));
+        Assert.Equal(layout, DicDonorImageService.IdentifyCeQuadratFooterLayout(target.Penultimate, target.Final, 1998, 1999));
+        target.Final[4] ^= 1;
+        Assert.Null(DicDonorImageService.IdentifyCeQuadratFooterLayout(target.Penultimate, target.Final, 1998, 1999));
+    }
+
     private static void AssertBinaryPayload(
         CeQuadratBinaryFooterVariant variant,
         uint variantWord,

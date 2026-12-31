@@ -10,7 +10,7 @@ internal static class CeQuadratProfileRule
 
         builder.AddName("CeQuadrat/WinOnCD");
         builder.JolietRecordOrdering = JolietRecordOrdering.AccentFoldedCaseSensitiveIdentifier;
-        builder.JolietPathTableOrdering = JolietPathTableOrdering.PreservePrimaryDirectoryOrder;
+        builder.JolietPathTableOrdering = JolietPathTableOrdering.CaseSensitiveUcs2Identifier;
         builder.AddRule("CeQuadrat private Joliet directory-link-table context");
         return true;
     }

@@ -7,6 +7,133 @@ namespace DumpToolbox.Core.Tests;
 
 public sealed class SkeletonHashManifestTests
 {
+    [Theory]
+    [InlineData(false, 24, false)]
+    [InlineData(false, 136331, false)]
+    [InlineData(true, 24, false)]
+    [InlineData(true, 136331, false)]
+    [InlineData(false, 24, true)]
+    [InlineData(false, 136331, true)]
+    [InlineData(true, 24, true)]
+    [InlineData(true, 136331, true)]
+    public async Task EmptyGapAtOrBeyondImageEndIsPreservedWithoutAnOutOfBoundsRegion(bool raw, int lba, bool xa)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"skeleton-empty-gap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string skeleton = Path.Combine(directory, "disc.skeleton");
+            string hash = Path.Combine(directory, "disc.hash");
+            byte[] cooked = BuildIsoWithManifestlessFiles([1, 2, 3, 4]);
+            await File.WriteAllBytesAsync(skeleton, raw ? ToRawMode1(cooked) : cooked);
+            string gap = $"GAP_{lba:D7}" + (xa ? ".XA" : "");
+            string manifest = $"{SkeletonResurrectionService.EmptySha1} {gap}\n";
+            await File.WriteAllTextAsync(hash, manifest);
+
+            var inspection = await new SkeletonResurrectionService().InspectAsync(skeleton, hash);
+
+            var entry = Assert.Single(inspection.Entries, e => e.ManifestPath == gap);
+            Assert.Equal(SkeletonSpecialKind.UnmappedHashEntry, entry.SpecialKind);
+            Assert.False(entry.CanRestore);
+            Assert.Equal(0, entry.DataLength);
+            Assert.Equal(SkeletonResurrectionService.EmptySha1, entry.Sha1);
+            Assert.Equal(1, inspection.UnmappedHashEntryCount);
+            Assert.DoesNotContain(inspection.Entries, e => e.SpecialKind == SkeletonSpecialKind.Gap);
+            Assert.Contains(inspection.InspectionWarnings, w => w.Contains(gap, StringComparison.Ordinal));
+            Assert.Equal(manifest, await File.ReadAllTextAsync(hash));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false, 24)]
+    [InlineData(false, 136331)]
+    [InlineData(true, 24)]
+    [InlineData(true, 136331)]
+    public async Task NonemptyGapOutsideImageStillRejectsInvalidBounds(bool raw, int lba)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"skeleton-nonempty-gap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string skeleton = Path.Combine(directory, "disc.skeleton");
+            string hash = Path.Combine(directory, "disc.hash");
+            byte[] cooked = BuildIsoWithManifestlessFiles([1, 2, 3, 4]);
+            await File.WriteAllBytesAsync(skeleton, raw ? ToRawMode1(cooked) : cooked);
+            await File.WriteAllTextAsync(hash, $"{new string('1', 40)} GAP_{lba:D7}\n");
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                new SkeletonResurrectionService().InspectAsync(skeleton, hash));
+            Assert.Contains("outside skeleton range", error.Message);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ShortImageWarningsPreserveDeclaredFileAndVolumeMetadata()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"skeleton-short-volume-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            byte[] image = BuildIsoWithManifestlessFiles([1, 2, 3, 4]);
+            WriteBothEndian32(image.AsSpan(16 * 2048), 80, 40);
+            int record = image.AsSpan(20 * 2048, 2048).IndexOf("PRESENT.BIN;1"u8) - 33;
+            WriteBothEndian32(image.AsSpan(20 * 2048 + record), 10, 32 * 2048);
+            string skeleton = Path.Combine(directory, "disc.skeleton");
+            string hash = Path.Combine(directory, "disc.hash");
+            await File.WriteAllBytesAsync(skeleton, image);
+            await File.WriteAllTextAsync(hash, $"{new string('1', 40)} PRESENT.BIN\n");
+
+            var inspection = await new SkeletonResurrectionService().InspectAsync(skeleton, hash);
+
+            var bounded = Assert.Single(inspection.Entries, e => e.Path == "/PRESENT.BIN");
+            Assert.Equal(3 * 2048, bounded.DataLength);
+            Assert.Equal(32 * 2048, bounded.IsoDeclaredDataLength);
+            Assert.Equal(image, await File.ReadAllBytesAsync(skeleton));
+            Assert.Contains(inspection.InspectionWarnings, w => w.Contains("declares 40 sectors", StringComparison.Ordinal));
+            Assert.Contains(inspection.InspectionWarnings, w => w.Contains("1 file record(s)", StringComparison.Ordinal));
+            string report = SkeletoolFixReportService.Build(inspection, new Dictionary<string, SkeletonSourceMatch>());
+            Assert.Contains("[WARNINGS]", report);
+            Assert.Contains("declares 40 sectors", report);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InRangeNonemptyGapRemainsRestorable(bool raw)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"skeleton-in-range-gap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            byte[] cooked = BuildIsoWithManifestlessFiles([1, 2, 3, 4]);
+            string skeleton = Path.Combine(directory, "disc.skeleton");
+            string hash = Path.Combine(directory, "disc.hash");
+            await File.WriteAllBytesAsync(skeleton, raw ? ToRawMode1(cooked) : cooked);
+            await File.WriteAllTextAsync(hash, $"{new string('1', 40)} GAP_0000023\n");
+
+            var inspection = await new SkeletonResurrectionService().InspectAsync(skeleton, hash);
+
+            var gap = Assert.Single(inspection.Entries, e => e.SpecialKind == SkeletonSpecialKind.Gap);
+            Assert.Equal(23u, gap.ExtentLba);
+            Assert.Equal(2048, gap.DataLength);
+            Assert.True(gap.CanRestore);
+            Assert.Empty(inspection.InspectionWarnings);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private static byte[] ToRawMode1(byte[] cooked)
+    {
+        byte[] raw = new byte[cooked.Length / 2048 * 2352];
+        for (int lba = 0; lba < cooked.Length / 2048; lba++)
+            SkeletonResurrectionService.BuildMode1Sector(lba, cooked.AsSpan(lba * 2048, 2048), raw.AsSpan(lba * 2352, 2352));
+        return raw;
+    }
+
     [Fact]
     public async Task InspectionMapsRedumperRootPrefixAndPreservesManifestPath()
     {

@@ -50,11 +50,8 @@ public sealed partial class DicLogImportService
                 continue;
             }
 
-            // Classic HFS supports at most 65,535 allocation blocks.  Toast commonly
-            // rounds the allocation-block quantum to a 2048-byte boundary; choosing
-            // enough 512-byte blocks to keep the count under ~60k reproduces the
-            // observed 10 KiB allocation geometry on the first Toast 3.0.5 hybrid
-            // without embedding title-specific constants.
+            // Classic HFS supports up to 65,535 allocation blocks. Round the Toast allocation size to a 2048-byte
+            // boundary and aim for fewer than 60,000 blocks.
             const ushort bitmapStartBlock = 3;
             const ushort firstAllocationBlock = 18;
             long usableAppleBlocks = Math.Max(0, (long)partition.BlockCount - firstAllocationBlock);

@@ -4,6 +4,16 @@ namespace DumpToolbox.Core.Tests;
 
 public sealed class MasteringProfileDetectorTests
 {
+    [Theory]
+    [InlineData("IMAPI ISO-9660 Formatter Copyright (C) 2001 Microsoft & Roxio", true)]
+    [InlineData("Another formatter Copyright Roxio", false)]
+    public void ImapiPreparerProvesNativeByteOrdering(string preparer, bool imapi)
+    {
+        var profile = MasteringProfileDetector.Detect(new("", [], [], 0, false, "%/E", preparer));
+        Assert.Equal(imapi ? JolietRecordOrdering.LittleEndianUcs2ByteOrder : JolietRecordOrdering.CaseSensitiveUcs2Identifier, profile.JolietRecordOrdering);
+        Assert.Equal(imapi ? JolietPathTableOrdering.LittleEndianUcs2ByteOrder : JolietPathTableOrdering.CaseSensitiveUcs2Identifier, profile.JolietPathTableOrdering);
+    }
+
     [Fact]
     public void EasyCdCreator42SelectsObservedRootFileNumber()
     {
@@ -18,7 +28,7 @@ public sealed class MasteringProfileDetectorTests
         IMasteringProfile profile = MasteringProfileDetector.Detect(evidence);
 
         Assert.Equal((byte)0x2D, profile.SupplementaryRootXaFileNumber);
-        Assert.Equal(JolietRecordOrdering.PreservePrimaryRecordOrder, profile.JolietRecordOrdering);
+        Assert.Equal(JolietRecordOrdering.PrimaryOrderWithSortedExtensions, profile.JolietRecordOrdering);
         Assert.Equal(JolietPathTableOrdering.PreservePrimaryDirectoryOrder, profile.JolietPathTableOrdering);
         Assert.Contains("Easy CD Creator", profile.Name, StringComparison.Ordinal);
     }
@@ -79,7 +89,7 @@ public sealed class MasteringProfileDetectorTests
     }
 
     [Fact]
-    public void CeQuadratRetainsItsProvenPrimaryPathTableOrder()
+    public void CeQuadratUsesSupplementaryIdentifierNumberingIndependentlyOfAllocation()
     {
         var evidence = new MasteringEvidence(
             string.Empty,
@@ -92,7 +102,7 @@ public sealed class MasteringProfileDetectorTests
         IMasteringProfile profile = MasteringProfileDetector.Detect(evidence);
 
         Assert.Equal(JolietRecordOrdering.AccentFoldedCaseSensitiveIdentifier, profile.JolietRecordOrdering);
-        Assert.Equal(JolietPathTableOrdering.PreservePrimaryDirectoryOrder, profile.JolietPathTableOrdering);
+        Assert.Equal(JolietPathTableOrdering.CaseSensitiveUcs2Identifier, profile.JolietPathTableOrdering);
     }
 
     [Fact]

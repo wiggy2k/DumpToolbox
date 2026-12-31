@@ -88,8 +88,9 @@ public sealed record DicDonorScanResult(
 /// Primary ISO9660 records remain the physical reconstruction
 /// authority. When a valid Joliet SVD is present, its namespace is also parsed so the ISO
 /// Extractor can expose user-visible Joliet names and record their correspondence to the
-/// primary records in the extraction manifest. A same-disc donor (exact PVD + volume label)
-/// may donate its original primary ISO9660 metadata sectors. A non-matching donor is still
+/// primary records in the extraction manifest. A descriptor-matched donor (exact PVD + volume label)
+/// may fill unproven filesystem metadata; explicit DIC captures remain authoritative.
+/// Descriptor equality does not prove whole-image identity. A non-matching donor is still
 /// useful as a recursively searched pool of file payloads.
 /// </summary>
 public sealed partial class DicDonorImageService
@@ -133,6 +134,15 @@ public sealed partial class DicDonorImageService
         DonorFilesystem filesystem = await ParseFilesystemAsync(image, cancellationToken).ConfigureAwait(false);
         if (filesystem.Pvd is null)
             throw new InvalidOperationException("The source image does not contain a readable ISO9660 Primary Volume Descriptor.");
+
+        // Empty folders carry ordinary pathname evidence too. Preserve the visible
+        // namespace as host directories, without requiring the private manifest.
+        var visibleRecords = filesystem.HasJoliet ? filesystem.JolietFiles : filesystem.Files;
+        foreach (DicDonorFile directory in visibleRecords.Where(file => file.IsDirectory))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(Path.Combine(root, BuildFilesystemExtractionPath(directory.Path)));
+        }
 
         DicDonorFile[] fileRecords = filesystem.Files.Where(file => !file.IsDirectory).ToArray();
         DicDonorFile[] jolietFileRecords = filesystem.JolietFiles.Where(file => !file.IsDirectory).ToArray();
@@ -182,11 +192,32 @@ public sealed partial class DicDonorImageService
             string relativePath = file.IsEmbeddedNeroProject
                 ? BuildPrivateNeroExtractionPath(file)
                 : normalPath
-                ? BuildFilesystemExtractionPath(visiblePath)
+                ? BuildFilesystemExtractionPath(visiblePath, isFile: true)
                 : BuildPrivateExtractionPath(file);
             string destination = Path.Combine(root, relativePath);
 
-            await ExtractFileAsync(image, file, destination, cancellationToken).ConfigureAwait(false);
+            // Some mastered namespaces contain both a file and a directory with
+            // the same name. Preserve both using a reversible host-only leaf escape.
+            if (normalPath && Directory.Exists(destination))
+            {
+                string leaf = visiblePath.Replace('\\', '/').Split('/').Last();
+                relativePath = Path.Combine(Path.GetDirectoryName(relativePath) ?? "", DiscExtractionHostNames.EncodeFileCollision(leaf));
+                destination = Path.Combine(root, relativePath);
+                if (File.Exists(destination) || Directory.Exists(destination))
+                    throw new IOException($"The escaped file/directory collision path is already occupied: {relativePath}");
+            }
+
+            try
+            {
+                await ExtractFileAsync(image, file, destination, cancellationToken).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException ex)
+            {
+                // A split data track can have ISO records pointing into later
+                // tracks. Keep the available files; never publish a partial file.
+                warnings.Add($"Could not extract '{file.Path}': {ex.Message} Supply the containing track or complete image for this payload.");
+                continue;
+            }
             manifest.Files.Add(new IsoExtractionManifestFile
             {
                 IsoPath = file.Path,
@@ -290,13 +321,16 @@ public sealed partial class DicDonorImageService
         warnings);
     }
 
-    private static string BuildFilesystemExtractionPath(string isoPath)
+    private static string BuildFilesystemExtractionPath(string isoPath, bool isFile = false)
     {
         string[] parts = NormalizePath(isoPath)
             .Split('/', StringSplitOptions.RemoveEmptyEntries)
             .Select(SanitizeHostName)
             .ToArray();
-        return parts.Length == 0 ? "_root_file" : Path.Combine(parts);
+        string result = parts.Length == 0 ? "_root_file" : Path.Combine(parts);
+        // Malformed-but-readable ISO records can have an empty decoded filename.
+        // Preserve their payload as a file rather than targeting the parent folder.
+        return isFile && isoPath.Replace('\\', '/').EndsWith('/') ? Path.Combine(result, "_") : result;
     }
 
     private static string BuildPrivateExtractionPath(DicDonorFile file)
@@ -319,7 +353,7 @@ public sealed partial class DicDonorImageService
             $"LBA_{file.ExtentLba:D8}_{name}");
     }
 
-    private static DicDonorFile? FindUnambiguousJolietRecord(
+    internal static DicDonorFile? FindUnambiguousJolietRecord(
         DicDonorFile primary,
         IReadOnlyList<DicDonorFile> jolietFiles)
     {
@@ -334,6 +368,17 @@ public sealed partial class DicDonorImageService
 
         if (candidates.Length == 1)
             return candidates[0];
+
+        // Empty records commonly share a dummy extent. Their names still carry
+        // identity: a unique whole-path projection is stronger than a shared
+        // address or timestamp. Retain the Joliet spelling instead of exporting
+        // an artificial parallel primary-name tree for these files.
+        if (primary.DataLength == 0 && candidates.Length > 1)
+        {
+            var named = candidates.Where(candidate =>
+                DicLogImportService.SourceJolietPathMatchesPrimaryEntry(candidate.Path, primary.Path)).ToArray();
+            if (named.Length == 1) return named[0];
+        }
 
         if (candidates.Length > 1 && primary.RecordingTime is DateTimeOffset primaryTime)
         {
@@ -371,6 +416,7 @@ public sealed partial class DicDonorImageService
 
     private static string SanitizeHostName(string name)
     {
+        if (DiscExtractionHostNames.RequiresEncoding(name)) return DiscExtractionHostNames.Encode(name);
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
         var builder = new StringBuilder(name.Length);
         foreach (char ch in name)
@@ -398,16 +444,24 @@ public sealed partial class DicDonorImageService
             cancellationToken);
     }
 
+    // Image-input recovery can use the source's primary/Joliet correspondence
+    // to identify files without promoting its sectors to target evidence.
+    internal Task<DicDonorScanResult> MatchFileSourcesAsync(
+        SkeletonInspectionResult inspection, string sourcePath, string cacheRoot,
+        CancellationToken cancellationToken = default)
+        => MatchCoreAsync(inspection, sourcePath, cacheRoot, false, null,
+            cancellationToken, fileSourcesOnly: true);
+
     private async Task<DicDonorScanResult> MatchCoreAsync(
         SkeletonInspectionResult inspection,
         string donorImagePath,
         string cacheRoot,
         bool applySameDiscMetadata,
         IProgress<DicDonorProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool fileSourcesOnly = false)
     {
         if (string.IsNullOrWhiteSpace(donorImagePath))
-            throw new ArgumentException("Choose a 2048-byte ISO or 2352-byte BIN/IMG donor image.", nameof(donorImagePath));
+            throw new ArgumentException("Choose an ISO, BIN/IMG, NRG, MDS/MDF or CDI source image.", nameof(donorImagePath));
 
         string donorPath = Path.GetFullPath(donorImagePath);
         if (!File.Exists(donorPath))
@@ -416,14 +470,27 @@ public sealed partial class DicDonorImageService
         var warnings = new List<string>();
         progress?.Report(new DicDonorProgress(0, 1, "Opening donor image"));
 
+        var capturedSource = fileSourcesOnly ? null : await new DicLoggedSourceImageRecoveryService().TryRecoverAsync(
+            inspection, donorPath, cacheRoot,
+            new Progress<string>(message => progress?.Report(new DicDonorProgress(0, 1, message))),
+            cancellationToken).ConfigureAwait(false);
+        if (capturedSource is not null)
+        {
+            warnings.Add("A log-assisted raw source reconstruction matched every supplied target hash. " +
+                "The verified copy is used as the donor; the supplied source image was not changed.");
+            donorPath = capturedSource.FilePath;
+        }
+
         DonorImageReader donor;
         try
         {
             donor = await DonorImageReader.OpenAsync(donorPath, cancellationToken).ConfigureAwait(false);
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException) when (!fileSourcesOnly)
         {
-            return await MatchUdfAsync(inspection, donorPath, cacheRoot, progress, cancellationToken).ConfigureAwait(false);
+            var prepared = await SourceDiscImagePreparation.PrepareAsync(donorPath, cancellationToken).ConfigureAwait(false);
+            var udfResult = await MatchUdfAsync(inspection, prepared.Path, cacheRoot, progress, cancellationToken).ConfigureAwait(false);
+            return udfResult with { ImagePath = donorPath, Warnings = udfResult.Warnings.Concat(prepared.Warnings).ToArray() };
         }
 
         await using DonorImageReader ownedDonor = donor;
@@ -433,8 +500,9 @@ public sealed partial class DicDonorImageService
 
         byte[]? targetPvd = await ReadTargetLogicalSectorAsync(inspection, SystemAreaSectors, cancellationToken).ConfigureAwait(false);
         bool pvdMatches = targetPvd is not null && targetPvd.AsSpan().SequenceEqual(filesystem.Pvd);
-        bool volumeMatches = !string.IsNullOrWhiteSpace(filesystem.VolumeIdentifier) &&
-                             filesystem.VolumeIdentifier.Equals(inspection.VolumeIdentifier, StringComparison.OrdinalIgnoreCase);
+        // Empty ISO volume labels are valid. Exact PVD equality remains required
+        // before the source can supply metadata or raw/exactness regions.
+        bool volumeMatches = filesystem.VolumeIdentifier.Equals(inspection.VolumeIdentifier, StringComparison.OrdinalIgnoreCase);
         bool sameDisc = pvdMatches && volumeMatches;
 
         // A cooked 2048-byte ISO can be extremely useful when restoring a raw 2352-byte
@@ -443,16 +511,19 @@ public sealed partial class DicDonorImageService
         // In that combination treat the image strictly as a filesystem/file-payload source,
         // even when its PVD and volume identifier prove that it came from the same disc.
         bool payloadOnlySource = inspection.ImageKind == SkeletonImageKind.Raw2352 &&
-                                 donor.SectorSize == CookedSectorSize;
-        bool exactDonorEligible = sameDisc && !payloadOnlySource;
+                                 !donor.HasExactRawSectors;
+        warnings.AddRange(donor.SourceWarnings);
+        bool exactDonorEligible = sameDisc && !payloadOnlySource && !fileSourcesOnly;
 
-        if (payloadOnlySource)
+        if (fileSourcesOnly)
+        {
+            warnings.Add("Used source ISO9660/Joliet correspondence to identify file contents only; source filesystem metadata and raw/exactness regions were not copied.");
+        }
+        else if (payloadOnlySource)
         {
             warnings.Add(
-                "The selected source is a 2048-byte cooked ISO while the DIC target is a raw 2352-byte CD. " +
-                "It will be used only as a recursive source of ISO9660 file payloads. " +
-                "It will not supply primary metadata sectors, system/slack/exactness regions, raw framing, XA subheaders, EDC/ECC, audio, or Mode 2 Form 2 raw bytes. " +
-                "A 2352-byte BIN is still required for any raw-sector exactness requirements.");
+                "This ISO supplies file contents, but does not preserve original raw-sector headers or error-correction bytes. " +
+                "Data outside files is not copied directly during donor scanning. Reconstruction can still test those bytes separately against the target hashes.");
         }
         else if (!sameDisc)
         {
@@ -471,6 +542,7 @@ public sealed partial class DicDonorImageService
                 donor,
                 filesystem.MetadataLbas,
                 inspection,
+                warnings,
                 progress,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -488,7 +560,11 @@ public sealed partial class DicDonorImageService
         int optionalApplied = 0;
         bool donorRequirementsSatisfied = mandatoryRequirements.Length == 0;
 
-        if (mandatoryRequirements.Length > 0 && payloadOnlySource)
+        if (mandatoryRequirements.Length > 0 && fileSourcesOnly)
+        {
+            warnings.Add($"File-only matching leaves {mandatoryRequirements.Length:N0} mandatory raw/exact donor region(s) unsatisfied.");
+        }
+        else if (mandatoryRequirements.Length > 0 && payloadOnlySource)
         {
             warnings.Add(
                 $"This recovery still has {mandatoryRequirements.Length:N0} mandatory raw/exact donor region(s). " +
@@ -525,10 +601,14 @@ public sealed partial class DicDonorImageService
 
         if (optionalExactnessRequirements.Length > 0)
         {
-            if (payloadOnlySource)
+            if (fileSourcesOnly)
+            {
+                warnings.Add($"File-only matching did not copy {optionalExactnessRequirements.Length:N0} optional metadata, slack or raw-sector region(s).");
+            }
+            else if (payloadOnlySource)
             {
                 warnings.Add(
-                    $"{optionalExactnessRequirements.Length:N0} optional exactness region(s) were not copied because a cooked ISO is file-source evidence only for a raw-CD target.");
+                    $"Used the ISO for file contents. Did not copy {optionalExactnessRequirements.Length:N0} additional regions, such as padding and metadata; these need separate reconstruction and hash checks.");
             }
             else if (!sameDisc)
             {
@@ -551,6 +631,8 @@ public sealed partial class DicDonorImageService
         }
 
         Directory.CreateDirectory(cacheRoot);
+        if (capturedSource is not null && exactDonorEligible && applySameDiscMetadata)
+            DicVerifiedDonorMetadata.Remember(inspection, donorPath, capturedSource, cancellationToken);
         string donorCache = Path.Combine(cacheRoot, BuildDonorCacheId(donorPath));
         Directory.CreateDirectory(donorCache);
 
@@ -684,3 +766,4 @@ public sealed partial class DicDonorImageService
     }
 
 }
+

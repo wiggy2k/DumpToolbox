@@ -73,41 +73,45 @@ public sealed partial class SkeletonResurrectionService
                     UsesWholeImageCrc32: true));
             }
 
-            if (!TrySolveCrc32Patch(effects, targetCrc32 ^ baselineImageCrc, out uint privateValue))
+            if (!TrySolveCrc32PatchCandidates(effects, targetCrc32 ^ baselineImageCrc, out var privateValues))
             {
                 activity?.Report(
                     "NERO SYSTEM_AREA: the Redumper whole-image CRC32 did not yield a supported four-byte value.");
                 return false;
             }
 
-            byte[] logicalSystemArea = BuildNeroSystemAreaForPrivateValue(info, privateValue);
-            string actualSystemAreaSha1 = Convert.ToHexString(SHA1.HashData(logicalSystemArea)).ToLowerInvariant();
-            if (!actualSystemAreaSha1.Equals(info.ExpectedSystemAreaSha1, StringComparison.OrdinalIgnoreCase))
+            foreach (uint privateValue in privateValues)
             {
-                activity?.Report(
-                    $"NERO SYSTEM_AREA: CRC32 produced candidate private bytes {privateValue:X8}, but its 32 KiB " +
-                    $"SYSTEM_AREA SHA-1 {actualSystemAreaSha1} did not match the manifest. The candidate was rejected.");
-                return false;
-            }
+                byte[] logicalSystemArea = BuildNeroSystemAreaForPrivateValue(info, privateValue);
+                string actualSystemAreaSha1 = Convert.ToHexString(SHA1.HashData(logicalSystemArea)).ToLowerInvariant();
+                if (!actualSystemAreaSha1.Equals(info.ExpectedSystemAreaSha1, StringComparison.OrdinalIgnoreCase))
+                {
+                    activity?.Report(
+                        $"NERO SYSTEM_AREA: CRC32 produced candidate private bytes {privateValue:X8}, but its 32 KiB " +
+                        $"SYSTEM_AREA SHA-1 {actualSystemAreaSha1} did not match the manifest. The candidate was rejected.");
+                    continue;
+                }
 
-            byte[] finalRegion = BuildNeroPhysicalSystemArea(
-                inspection,
-                info,
-                privateValue,
-                originalRegion);
-            WriteFilePrefix(imagePath, finalRegion, cancellationToken);
-            regionWasWritten = true;
-            keepGeneratedRegion = true;
-            progress?.Report(new NeroSystemAreaRecoveryProgress(
-                32,
-                32,
-                stopwatch.Elapsed,
-                privateValue,
-                UsesWholeImageCrc32: true));
-            activity?.Report(
-                $"NERO SYSTEM_AREA: CRC32 recovered private bytes {privateValue:X8}; " +
-                $"generated 32 KiB payload SHA-1 {actualSystemAreaSha1} MATCH.");
-            return true;
+                byte[] finalRegion = BuildNeroPhysicalSystemArea(
+                    inspection,
+                    info,
+                    privateValue,
+                    originalRegion);
+                WriteFilePrefix(imagePath, finalRegion, cancellationToken);
+                regionWasWritten = true;
+                keepGeneratedRegion = true;
+                progress?.Report(new NeroSystemAreaRecoveryProgress(
+                    32,
+                    32,
+                    stopwatch.Elapsed,
+                    privateValue,
+                    UsesWholeImageCrc32: true));
+                activity?.Report(
+                    $"NERO SYSTEM_AREA: CRC32 recovered private bytes {privateValue:X8}; " +
+                    $"generated 32 KiB payload SHA-1 {actualSystemAreaSha1} MATCH.");
+                return true;
+            }
+            return false;
         }
         catch (OperationCanceledException)
         {
@@ -144,6 +148,43 @@ public sealed partial class SkeletonResurrectionService
             privateValue,
             originalRegion);
         WriteFilePrefix(imagePath, generatedRegion, cancellationToken);
+    }
+
+    /// <summary>Builds an unverified Nero system-area candidate together with pending
+    /// metadata patches. CRC32 selects the four private bytes; callers must verify
+    /// every cryptographic target before accepting the combined candidate.</summary>
+    public static IReadOnlyList<ImageBytePatch> PreviewDicNeroSystemAreaPatches(
+        SkeletonInspectionResult inspection, string imagePath,
+        IReadOnlyList<ImageBytePatch> metadataPatches, ImageCrc32Patches screen,
+        CancellationToken cancellationToken = default)
+    {
+        var info = inspection.NeroSystemAreaRecovery;
+        if (inspection.SourceKind != SkeletonSourceKind.DiscImageCreator ||
+            info is not { DetectedFromDic: true, DicSystemAreaLayoutCompatible: true } ||
+            !uint.TryParse(inspection.ExpectedImageCrc32, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint expected) ||
+            string.IsNullOrWhiteSpace(inspection.ExpectedImageMd5) && string.IsNullOrWhiteSpace(inspection.ExpectedImageSha1)) return [];
+        int length = inspection.SectorSize == CookedSectorSize ? NeroSystemAreaBytes : SystemAreaSectors * RawSectorSize;
+        if (new FileInfo(imagePath).Length < length || metadataPatches.Any(p => p.Offset < length)) return [];
+        byte[] original = ReadFilePrefix(imagePath, length, cancellationToken);
+        uint[] values;
+        if (info.DicKnownPrivateValue is uint known) values = [known];
+        else
+        {
+            byte[] zero = BuildNeroPhysicalSystemArea(inspection, info, 0, original);
+            var zeroPatch = new ImageBytePatch(0, original, zero);
+            uint baseline = screen.Calculate(metadataPatches.Concat([zeroPatch]).ToArray());
+            uint zeroOnly = screen.Calculate([zeroPatch]);
+            var effects = new uint[32];
+            for (int bit = 0; bit < 32; bit++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                effects[bit] = screen.Calculate([new(0, original,
+                    BuildNeroPhysicalSystemArea(inspection, info, 1u << bit, original))]) ^ zeroOnly;
+            }
+            if (!TrySolveCrc32PatchCandidates(effects, expected ^ baseline, out values)) return [];
+        }
+        return values.Select(value => new ImageBytePatch(0, original, BuildNeroPhysicalSystemArea(inspection, info, value, original)))
+            .Where(patch => !original.AsSpan().SequenceEqual(patch.Replacement)).ToArray();
     }
 
     internal static bool TryApplyDicNeroSystemArea(
@@ -185,12 +226,12 @@ public sealed partial class SkeletonResurrectionService
 
         try
         {
-            uint privateValue;
+            uint[] privateValues;
             if (info.DicKnownPrivateValue is uint preservedValue)
             {
-                privateValue = preservedValue;
+                privateValues = [preservedValue];
                 activity?.Report(
-                    $"NERO SYSTEM AREA: using private bytes {privateValue:X8} preserved directly by DIC offset evidence.");
+                    $"NERO SYSTEM AREA: using private bytes {preservedValue:X8} preserved directly by DIC offset evidence.");
             }
             else
             {
@@ -223,67 +264,70 @@ public sealed partial class SkeletonResurrectionService
                     effects[bit] = suffixShift.Apply(regionDifference);
                 }
 
-                if (!TrySolveCrc32Patch(effects, targetCrc32 ^ baselineImageCrc, out privateValue))
+                if (!TrySolveCrc32PatchCandidates(effects, targetCrc32 ^ baselineImageCrc, out privateValues))
                 {
                     activity?.Report(
-                        "NERO SYSTEM AREA: the DIC whole-image CRC32 does not yield a unique supported four-byte Nero value; " +
+                        "NERO SYSTEM AREA: the DIC whole-image CRC32 does not yield a bounded supported set of four-byte Nero values; " +
                         "the original synthetic system area was retained.");
                     return false;
                 }
             }
 
-            byte[] finalRegion = BuildNeroPhysicalSystemArea(
-                inspection,
-                info,
-                privateValue,
-                originalRegion);
-            WriteFilePrefix(imagePath, finalRegion, cancellationToken);
-            regionWasWritten = true;
-
-            if (hasKnownPrivateValue && !HasExpectedImageHashes(inspection))
+            activity?.Report($"NERO SYSTEM AREA: verifying {privateValues.Length} CRC-equivalent private value(s) against the original cryptographic hashes.");
+            foreach (uint privateValue in privateValues)
             {
+                byte[] finalRegion = BuildNeroPhysicalSystemArea(
+                    inspection,
+                    info,
+                    privateValue,
+                    originalRegion);
+                WriteFilePrefix(imagePath, finalRegion, cancellationToken);
+                regionWasWritten = true;
+
+                if (hasKnownPrivateValue && !DicTargetVerification.HasExpectedHashes(inspection))
+                {
+                    keepGeneratedRegion = true;
+                    activity?.Report(
+                        $"NERO SYSTEM AREA: generated from DIC-preserved private bytes {privateValue:X8}.");
+                    return true;
+                }
+
+                HashCalculationResult actual = new HashCalculationService()
+                    .CalculateAsync(
+                        imagePath,
+                        new HashCalculationOptions(Crc32: true, Md5: true, Sha1: true),
+                        cancellationToken: cancellationToken)
+                    .GetAwaiter()
+                    .GetResult();
+
+                bool verified = DicTargetVerification.HasExpectedHashes(inspection) &&
+                    DicTargetVerification.MatchesHashes(inspection, actual);
+
+                // Directly captured private bytes are exact evidence even during a partial
+                // cumulative DIC rebuild whose whole-image hashes cannot match yet.
+                if (!verified && hasKnownPrivateValue)
+                {
+                    keepGeneratedRegion = true;
+                    activity?.Report(
+                        $"NERO SYSTEM AREA: generated from DIC-preserved private bytes {privateValue:X8}; " +
+                        "whole-image verification remains pending until the other missing regions are restored.");
+                    return true;
+                }
+
+                if (!verified)
+                {
+                    activity?.Report(
+                        $"NERO SYSTEM AREA: CRC32 produced candidate private bytes {privateValue:X8}, but the DIC MD5/SHA-1 did not match. " +
+                        "The candidate was rejected.");
+                    continue;
+                }
+
                 keepGeneratedRegion = true;
                 activity?.Report(
-                    $"NERO SYSTEM AREA: generated from DIC-preserved private bytes {privateValue:X8}.");
+                    $"NERO SYSTEM AREA: recovered private bytes {privateValue:X8}; whole-image CRC32/MD5/SHA-1 MATCH.");
                 return true;
             }
-
-            HashCalculationResult actual = new HashCalculationService()
-                .CalculateAsync(
-                    imagePath,
-                    new HashCalculationOptions(Crc32: true, Md5: true, Sha1: true),
-                    cancellationToken: cancellationToken)
-                .GetAwaiter()
-                .GetResult();
-
-            string crc = actual.Hashes["CRC32"];
-            string md5 = actual.Hashes["MD5"];
-            string sha1 = actual.Hashes["SHA-1"];
-            bool verified = ExpectedInspectionHashesMatch(inspection, crc, md5, sha1);
-
-            // Directly captured private bytes are exact evidence even during a partial
-            // cumulative DIC rebuild whose whole-image hashes cannot match yet.
-            if (!verified && hasKnownPrivateValue)
-            {
-                keepGeneratedRegion = true;
-                activity?.Report(
-                    $"NERO SYSTEM AREA: generated from DIC-preserved private bytes {privateValue:X8}; " +
-                    "whole-image verification remains pending until the other missing regions are restored.");
-                return true;
-            }
-
-            if (!verified)
-            {
-                activity?.Report(
-                    $"NERO SYSTEM AREA: CRC32 produced candidate private bytes {privateValue:X8}, but the DIC MD5/SHA-1 did not match. " +
-                    "The candidate was rejected and the previous system area was restored.");
-                return false;
-            }
-
-            keepGeneratedRegion = true;
-            activity?.Report(
-                $"NERO SYSTEM AREA: recovered private bytes {privateValue:X8}; whole-image CRC32/MD5/SHA-1 MATCH.");
-            return true;
+            return false;
         }
         catch (OperationCanceledException)
         {
@@ -331,16 +375,17 @@ public sealed partial class SkeletonResurrectionService
         return rawSystemArea;
     }
 
-    private static bool TrySolveCrc32Patch(
+    internal static bool TrySolveCrc32PatchCandidates(
         ReadOnlySpan<uint> bitEffects,
         uint targetDifference,
-        out uint value)
+        out uint[] values)
     {
         if (bitEffects.Length != 32)
             throw new ArgumentException("Exactly 32 CRC32 bit effects are required.", nameof(bitEffects));
 
-        Span<uint> basis = stackalloc uint[32];
-        Span<uint> combinations = stackalloc uint[32];
+        var basis = new uint[32];
+        var combinations = new uint[32];
+        var nullspace = new List<uint>();
 
         for (int bit = 0; bit < 32; bit++)
         {
@@ -359,6 +404,7 @@ public sealed partial class SkeletonResurrectionService
                 vector ^= basis[pivot];
                 combination ^= combinations[pivot];
             }
+            if (vector == 0 && combination != 0) nullspace.Add(combination);
         }
 
         uint remaining = targetDifference;
@@ -368,7 +414,7 @@ public sealed partial class SkeletonResurrectionService
             int pivot = BitOperations.Log2(remaining);
             if (basis[pivot] == 0)
             {
-                value = 0;
+                values = [];
                 return false;
             }
 
@@ -376,7 +422,17 @@ public sealed partial class SkeletonResurrectionService
             solution ^= combinations[pivot];
         }
 
-        value = solution;
+        // Raw-sector EDC/ECC can make the influence matrix rank deficient.
+        // Enumerate a bounded nullspace instead of assuming CRC32 is unique.
+        if (nullspace.Count > 8) { values = []; return false; }
+        values = new uint[1 << nullspace.Count];
+        for (int choice = 0; choice < values.Length; choice++)
+        {
+            uint candidate = solution;
+            for (int bit = 0; bit < nullspace.Count; bit++)
+                if ((choice & (1 << bit)) != 0) candidate ^= nullspace[bit];
+            values[choice] = candidate;
+        }
         return true;
     }
 

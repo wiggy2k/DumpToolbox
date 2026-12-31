@@ -41,6 +41,13 @@ public static class SkeletoolFixReportService
             report.Append("    IGNORED MANIFEST-ONLY: ").Append(ignored);
         report.Append(newline).Append(newline);
 
+        if (inspection.InspectionWarnings.Count > 0)
+        {
+            report.Append("[WARNINGS]").Append(newline);
+            foreach (string warning in inspection.InspectionWarnings)
+                report.Append(warning).Append(newline);
+            report.Append(newline);
+        }
         AppendSection(report, "HAVE", have, matches, newline);
         report.Append(newline);
         AppendSection(report, "MISS", miss, matches, newline);

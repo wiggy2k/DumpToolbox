@@ -21,4 +21,4 @@ For UDF images it records:
 
 Evidence schema changes automatically mark older observations for refresh without changing ordinary catalogue scans. Ordering evidence is stored as raw on-disc facts; it does not automatically teach production reconstruction code from an isolated disc.
 
-The tab can gather pending evidence, cancel a run, mark present units pending again, and export analysis CSV files. In addition to the name-pair and EOF reports, analysis exports descriptor observations, Joliet directory-record order, Joliet path-table order, explicit namespace record pairs, UDF descriptors, UDF partition maps and VAT generations. This database is research input; it is not used directly as unreviewed reconstruction authority.
+The tab can gather pending evidence, cancel a run, mark present units pending again, and export analysis CSV files. In addition to the name-pair and EOF reports, analysis exports descriptor observations, Joliet directory-record order, Joliet path-table order, explicit namespace record pairs, UDF descriptors, UDF partition maps and VAT generations. Exported observations do not change reconstruction rules.

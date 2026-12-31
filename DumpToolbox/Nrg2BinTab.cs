@@ -113,18 +113,23 @@ public partial class MainWindow
             Nrg2BinProgressBar.Value = 0;
             Nrg2BinProgressText.Text = "Analysing...";
 
-            Nrg2BinInspection inspection = await _nrg2BinService.AnalyzeAsync(input, _nrg2BinCts.Token);
-            _nrg2BinInspection = inspection;
-            ApplyNrg2BinInspection(inspection);
+            var sw = new Stopwatch();
+            bool isDvd = false;
             string outputBin = Nrg2BinOutputBinBox.Text?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(outputBin)) outputBin = Nrg2BinService.SuggestBinPath(input);
             string outputCue = Nrg2BinOutputCueBox.Text?.Trim() ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(outputBin)) outputBin = inspection.IsDvd ? Nrg2BinService.SuggestIsoPath(input) : Nrg2BinService.SuggestBinPath(input);
-            if (inspection.IsDvd) { outputBin = Path.ChangeExtension(outputBin, ".iso"); outputCue = string.Empty; }
-            else if (string.IsNullOrWhiteSpace(outputCue)) outputCue = Nrg2BinService.SuggestCuePath(outputBin);
-            Nrg2BinOutputBinBox.Text = outputBin; Nrg2BinOutputCueBox.Text = outputCue;
-            foreach (string warning in inspection.Warnings) AppendNrg2BinLog($"WARNING: {warning}");
-
-            var sw = Stopwatch.StartNew();
+            if (string.IsNullOrWhiteSpace(outputCue)) outputCue = Nrg2BinService.SuggestCuePath(outputBin);
+            void OnInspected(Nrg2BinInspection inspection)
+            {
+                _nrg2BinInspection = inspection;
+                ApplyNrg2BinInspection(inspection);
+                isDvd = inspection.IsDvd;
+                Nrg2BinOutputBinBox.Text = isDvd ? Path.ChangeExtension(outputBin, ".iso") : outputBin;
+                Nrg2BinOutputCueBox.Text = isDvd ? string.Empty : outputCue;
+                foreach (string warning in inspection.Warnings) AppendNrg2BinLog($"WARNING: {warning}");
+                sw.Start();
+            }
+            var converter = new Nrg2BinService { InspectionCompleted = OnInspected };
             var progress = new Progress<Nrg2BinProgress>(p =>
             {
                 Nrg2BinProgressBar.Value = p.Fraction * 100;
@@ -133,16 +138,16 @@ public partial class MainWindow
                 SetWindowStatus($"NRG2BIN — {p.Fraction:P0}");
             });
             var activity = new Progress<string>(AppendNrg2BinLog);
-            Nrg2BinResult result = await _nrg2BinService.ConvertAsync(input, outputBin, outputCue, Nrg2BinSaveSubCheckBox.IsChecked == true, progress, activity, _nrg2BinCts.Token);
+            Nrg2BinResult result = await converter.ConvertAsync(input, outputBin, outputCue, Nrg2BinSaveSubCheckBox.IsChecked == true, progress, activity, _nrg2BinCts.Token, Nrg2BinRemoveFirstGapCheckBox.IsChecked == true);
             sw.Stop();
             Nrg2BinProgressBar.Value = 100;
             Nrg2BinProgressText.Text = $"Complete — {result.SectorCount:N0} sectors";
             AppendNrg2BinLog($"Complete in {sw.Elapsed}.");
-            AppendNrg2BinLog($"{(inspection.IsDvd ? "ISO" : "BIN")}: {result.OutputBinPath} ({result.OutputBytes:N0} bytes)");
-            if (!inspection.IsDvd) AppendNrg2BinLog($"CUE: {result.OutputCuePath}");
+            AppendNrg2BinLog($"{(isDvd ? "ISO" : "BIN")}: {result.OutputBinPath} ({result.OutputBytes:N0} bytes)");
+            if (!isDvd) AppendNrg2BinLog($"CUE: {result.OutputCuePath}");
             if (result.OutputSubPath is not null)
                 AppendNrg2BinLog($"SUB: {result.OutputSubPath}");
-            if (!inspection.IsDvd && Nrg2BinSendToFindCrcsCheckBox.IsChecked == true)
+            if (!isDvd && Nrg2BinSendToFindCrcsCheckBox.IsChecked == true)
             {
                 AppendNrg2BinLog($"FindCRCs source set to: {result.OutputBinPath}");
                 SendBinToFindCrcs(result.OutputBinPath);
@@ -173,7 +178,7 @@ public partial class MainWindow
     private async Task<Nrg2BinInspection> AnalyzeNrg2BinFromUiAsync(CancellationToken token)
     {
         string input = Nrg2BinInputBox.Text?.Trim() ?? string.Empty;
-        Nrg2BinInspection inspection = await _nrg2BinService.AnalyzeAsync(input, token);
+        Nrg2BinInspection inspection = await _nrg2BinService.AnalyzeAsync(input, token, Nrg2BinRemoveFirstGapCheckBox.IsChecked == true);
         if (inspection.IsDvd) { Nrg2BinOutputBinBox.Text = Nrg2BinService.SuggestIsoPath(input); Nrg2BinOutputCueBox.Text = string.Empty; }
         else { Nrg2BinOutputBinBox.Text = Nrg2BinService.SuggestBinPath(input); Nrg2BinOutputCueBox.Text = Nrg2BinService.SuggestCuePath(Nrg2BinOutputBinBox.Text!); }
         return inspection;
@@ -184,6 +189,7 @@ public partial class MainWindow
         Nrg2BinOutputImageLabel.Text = inspection.IsDvd ? "Output ISO" : "Output BIN";
         Nrg2BinOutputCueLabel.IsVisible = !inspection.IsDvd; Nrg2BinOutputCueBox.IsVisible = !inspection.IsDvd; Nrg2BinOutputCueBrowseButton.IsVisible = !inspection.IsDvd;
         Nrg2BinSaveSubCheckBox.IsVisible = !inspection.IsDvd; Nrg2BinSendToFindCrcsCheckBox.IsVisible = !inspection.IsDvd;
+        Nrg2BinRemoveFirstGapCheckBox.IsVisible = !inspection.IsDvd;
         Nrg2BinOutputBinBox.Watermark = inspection.IsDvd ? "2048-byte DVD ISO output..." : "Raw 2352-byte BIN output...";
         var text = new StringBuilder();
         text.AppendLine($"NRG v{inspection.FormatVersion} ({inspection.FooterId})   Mode: {inspection.RecordingMode}   Sessions: {inspection.SessionCount}   Tracks: {inspection.Tracks.Count}");
@@ -219,6 +225,7 @@ public partial class MainWindow
         Nrg2BinOutputImageLabel.Text = "Output image"; Nrg2BinOutputBinBox.Watermark = "BIN for CD / ISO for DVD...";
         Nrg2BinOutputCueLabel.IsVisible = true; Nrg2BinOutputCueBox.IsVisible = true; Nrg2BinOutputCueBrowseButton.IsVisible = true;
         Nrg2BinSaveSubCheckBox.IsVisible = true; Nrg2BinSendToFindCrcsCheckBox.IsVisible = true;
+        Nrg2BinRemoveFirstGapCheckBox.IsVisible = true;
     }
 
     private void SetNrg2BinRunning(bool running)
@@ -233,9 +240,16 @@ public partial class MainWindow
         Nrg2BinOutputBinBox.IsReadOnly = running;
         Nrg2BinOutputCueBox.IsReadOnly = running;
         Nrg2BinSaveSubCheckBox.IsEnabled = !running;
+        Nrg2BinRemoveFirstGapCheckBox.IsEnabled = !running;
         Nrg2BinSendToFindCrcsCheckBox.IsEnabled = !running;
     }
 
     private void AppendNrg2BinLog(string message) => AppendLog(Nrg2BinLogBox, message);
+    private void Nrg2BinRemoveFirstGapCheckBox_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (_nrg2BinInspection is null || _nrg2BinCts is not null) return;
+        _nrg2BinInspection = null;
+        Nrg2BinInspectionText.Text = "Pregap setting changed — analyse again to update the track layout.";
+    }
     private static string FormatNrgCueTime(long sectors) => $"{sectors / 4500:00}:{(sectors / 75) % 60:00}:{sectors % 75:00}";
 }

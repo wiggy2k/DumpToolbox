@@ -46,7 +46,12 @@ public sealed partial class Iso2BinService
 
             byte fileNumber = ParseDicHexByte(DicFileNumberRegex.Match(line));
             byte channelNumber = ParseDicHexByte(DicChannelNumberRegex.Match(line));
-            byte submode = ParseDicHexByte(DicSubmodeRegex.Match(line), mode == 2 ? (byte)(form == 2 ? 0x28 : 0x08) : (byte)0);
+            Match submodeMatch = DicSubmodeRegex.Match(line);
+            if (mode == 2 && !submodeMatch.Success && line.Contains("no edc", StringComparison.OrdinalIgnoreCase)) form = 2;
+            byte submode = ParseDicHexByte(submodeMatch, mode == 2 ? (byte)(form == 2 ? 0x28 : 0x08) : (byte)0);
+            // Native DIC commonly prints "mode 2 no edc" without "form 2".
+            // The XA Form bit is authoritative, including contradictory text.
+            if (mode == 2 && submodeMatch.Success) form = (submode & 0x20) != 0 ? 2 : 1;
             byte codingInfo = ParseDicHexByte(DicCodingInfoRegex.Match(line));
 
             sectors[lba] = new XaSectorMetadata(mode, form, fileNumber, channelNumber, submode, codingInfo);

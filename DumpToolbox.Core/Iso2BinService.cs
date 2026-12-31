@@ -34,7 +34,14 @@ public sealed record IsoInspectionResult(
     bool Iso9660DescriptorFound,
     bool XaMarkerFound,
     CdSectorMode SuggestedMode,
-    string DetectionMessage);
+    string DetectionMessage)
+{
+    public int InputSectorSize { get; init; } = 2048;
+    public bool IsRaw2352 => InputSectorSize == 2352;
+    public bool RequiresCue { get; init; }
+    public bool IsSupported => !RequiresCue && (Is2048Aligned || IsRaw2352);
+    public RawCdValidation? RawValidation { get; init; }
+}
 
 public sealed record CueTrackInspection(
     int Number,
@@ -75,7 +82,10 @@ public sealed record Iso2BinResult(
     bool ModeWasAutoDetected,
     string DetectionMessage,
     string? OutputCuePath = null,
-    int TrackCount = 1);
+    int TrackCount = 1)
+{
+    public Iso2BinTargetVerification? TargetVerification { get; init; }
+}
 
 public enum XaMetadataSourceKind
 {
@@ -133,6 +143,9 @@ public sealed partial class Iso2BinService
         string fullPath = Path.GetFullPath(inputPath);
         if (!File.Exists(fullPath))
             throw new FileNotFoundException("Input ISO file not found.", fullPath);
+
+        if (await LooksLikeRaw2352Async(fullPath, cancellationToken))
+            return await InspectRaw2352Async(fullPath, cancellationToken);
 
         long length = new FileInfo(fullPath).Length;
         bool aligned = length > 0 && length % CookedSectorSize == 0;
@@ -193,15 +206,19 @@ public sealed partial class Iso2BinService
             message = "No ISO9660 CD-XA marker was found; Auto will use Mode 1. Select Mode 2 Form 1 manually if required.";
         }
 
-        return new IsoInspectionResult(length, sectors, aligned, descriptorFound, xaFound, suggested, message);
+        bool ambiguous=aligned&&!descriptorFound&&length%RawSectorSize==0&&Path.GetExtension(fullPath).ToLowerInvariant() is ".bin" or ".img" or ".raw";
+        if(ambiguous)message="Unframed BIN could be cooked data or raw audio at this size. Supply a CUE to identify its sector layout.";
+        return new IsoInspectionResult(length, sectors, aligned, descriptorFound, xaFound, suggested, message){RequiresCue=ambiguous};
     }
 
     public async Task<CueInspectionResult> InspectCueAsync(
         string cuePath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool ignoreAudio = false)
     {
         CueSheet sheet = await ParseCueAsync(cuePath, cancellationToken);
-        CueLayout layout = await BuildCueLayoutAsync(sheet, cancellationToken);
+        CueLayout layout = await BuildCueLayoutAsync(sheet, cancellationToken, ignoreAudio);
+        if(ignoreAudio)layout=SelectDataTracks(layout);
 
         if (layout.TotalSectors <= 0)
             throw new InvalidOperationException("The CUE does not describe any sectors.");
@@ -244,9 +261,15 @@ public sealed partial class Iso2BinService
         HashTarget? target = null,
         IProgress<Iso2BinProgress>? progress = null,
         IProgress<string>? activity = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool tryTargetProfiles = true)
     {
+        if(Path.GetExtension(inputPath).Equals(".cue",StringComparison.OrdinalIgnoreCase))
+            return await ConvertCueAsync(inputPath,outputPath,xaMetadataPath,progress,activity,cancellationToken,target);
         IsoInspectionResult inspection = await InspectAsync(inputPath, cancellationToken);
+        if (inspection.IsRaw2352)
+            return await ConvertRaw2352Async(inputPath, outputPath, inspection, xaMetadataPath, target, progress, activity, cancellationToken);
+        if(inspection.RequiresCue)throw new InvalidOperationException(inspection.DetectionMessage);
         if (!inspection.Is2048Aligned)
             throw new InvalidOperationException(inspection.DetectionMessage);
         if (inspection.SectorCount == 0)
@@ -310,7 +333,7 @@ public sealed partial class Iso2BinService
         if (mode == CdSectorMode.Mode2Form1)
         {
             activity?.Report(xaMetadata is null
-                ? "Mode 2 Form 1 sectors use generic XA data subheader 00 00 08 00 (duplicated)."
+                ? "Initial conversion uses generic Mode 2 Form 1 XA data subheader 00 00 08 00 (duplicated)."
                 : "Mode 2 Form 1 sectors will use exact XA subheaders from the supplied metadata source where available; unmatched sectors fall back to 00 00 08 00.");
         }
 
@@ -359,6 +382,17 @@ public sealed partial class Iso2BinService
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            bool datesMatched = target?.PvdDates is not null &&
+                await TryRawPvdDatesAsync(partial, target, tryTargetProfiles, false, activity, cancellationToken) is not null;
+            bool runoutMatched = datesMatched || tryTargetProfiles && target is not null && xaMetadata is null &&
+                await TryMatchScrambledRunoutAsync(partial, outputSectorCount, mode, target, activity, cancellationToken);
+            if (tryTargetProfiles && !runoutMatched && target is not null && mode == CdSectorMode.Mode1 && xaMetadata is null)
+                await TryMatchMode1ReservedTargetAsync(partial, outputSectorCount, target, activity, cancellationToken);
+
+            if (tryTargetProfiles && !runoutMatched && target is not null && mode == CdSectorMode.Mode2Form1 && xaMetadata is null)
+                await TryMatchXaTargetAsync(partial, outputSectorCount, target, activity, cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(partial, destination, overwrite: true);
 
             ReportXaUsage(activity, xaMetadata, xaUsage);
@@ -391,10 +425,15 @@ public sealed partial class Iso2BinService
         string? xaMetadataPath = null,
         IProgress<Iso2BinProgress>? progress = null,
         IProgress<string>? activity = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        HashTarget? target = null,
+        bool ignoreAudio = false)
     {
         CueSheet sheet = await ParseCueAsync(cuePath, cancellationToken);
-        CueLayout layout = await BuildCueLayoutAsync(sheet, cancellationToken);
+        CueLayout layout = await BuildCueLayoutAsync(sheet, cancellationToken, ignoreAudio);
+        if(ignoreAudio)layout=SelectDataTracks(layout);
+        if(target is not null&&layout.Tracks.Count(t=>t.SourceType!="AUDIO")!=1)
+            throw new InvalidOperationException("A single Redump target requires exactly one data track in the CUE.");
         long totalSectors = layout.TotalSectors;
         if (totalSectors <= 0)
             throw new InvalidOperationException("The CUE does not describe any sectors.");
@@ -412,6 +451,7 @@ public sealed partial class Iso2BinService
         }
         ValidateDifferentPaths(inputCue, destination);
         ValidateDifferentPaths(inputCue, outputCue);
+        ValidateDifferentPaths(destination, outputCue);
 
         XaMetadataMap? xaMetadata = null;
         if (!string.IsNullOrWhiteSpace(xaMetadataPath))
@@ -427,7 +467,11 @@ public sealed partial class Iso2BinService
         string partial = destination + ".partial";
         string cuePartial = outputCue + ".partial";
         foreach (CueFileEntry sourceFile in sheet.Files)
+        {
             ValidateDifferentPaths(sourceFile.FullPath, partial);
+            ValidateDifferentPaths(sourceFile.FullPath, cuePartial);
+        }
+        ValidateDifferentPaths(inputCue,partial);ValidateDifferentPaths(inputCue,cuePartial);
         DeleteQuietly(partial);
         DeleteQuietly(cuePartial);
 
@@ -437,10 +481,13 @@ public sealed partial class Iso2BinService
         long inputBytesProcessed = 0;
 
         var xaUsage = new XaMetadataUsage();
+        Iso2BinTargetVerification? targetVerification=null;
+        long dataOffset=0,dataSectors=0;
 
         try
         {
             activity?.Report($"CUE: {inputCue}");
+            if(ignoreAudio)activity?.Report("Ignoring CUE AUDIO tracks, including their stored INDEX 00 pregaps. Data-track bytes retain their original addresses.");
             activity?.Report($"Source files: {sheet.Files.Count:N0}; tracks: {layout.Tracks.Count:N0}; total frames: {totalSectors:N0}.");
             foreach (CueFileEntry file in sheet.Files)
             {
@@ -456,8 +503,13 @@ public sealed partial class Iso2BinService
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     CueTrackInspection track = layout.Tracks[trackIndex];
-                    CueTrack model = sheet.Tracks[trackIndex];
+                    CueTrack model = sheet.Tracks.Single(t=>t.Number==track.Number);
                     int sourceSectorSize = SectorSize(model.Kind);
+                    if(track.RequiresConversion&&await LooksLikeRaw2352Async(track.SourceFilePath,cancellationToken,track.SourceOffset,track.SourceBytes))
+                        throw new InvalidOperationException($"Track {track.Number:00} is declared 2048-byte data but contains raw 2352-byte headers. Correct the CUE source geometry.");
+                    if(model.Kind!=CueTrackKind.Audio){dataOffset=sectorsProcessed*RawSectorSize;dataSectors=track.SectorCount;
+                        if(!track.RequiresConversion){var validation=await ValidateRawRangeAsync(track.SourceFilePath,track.SourceOffset,track.SectorCount,cancellationToken);activity?.Report($"Track {track.Number:00}: {validation.Summary}");
+                            if(validation.BadSync==validation.Sectors&&track.SourceBytes>=17*CookedSectorSize){await using var probe=OpenRead(track.SourceFilePath,FileOptions.Asynchronous|FileOptions.RandomAccess,65536);probe.Position=track.SourceOffset+16*CookedSectorSize;var descriptor=new byte[CookedSectorSize];await ReadExactlyAsync(probe,descriptor,cancellationToken);if(IsIso9660Descriptor(descriptor))throw new InvalidOperationException($"Track {track.Number:00} is declared raw 2352-byte data but contains a cooked 2048-byte descriptor.");}}}
 
                     activity?.Report(
                         $"Track {track.Number:00}: {Path.GetFileName(track.SourceFilePath)} [{track.SourceFileType}] " +
@@ -490,7 +542,7 @@ public sealed partial class Iso2BinService
                                 cookedBuffer,
                                 rawBuffer,
                                 count,
-                                sectorsProcessed,
+                                CueDiscStart(sheet,model,track)+trackProcessed,
                                 mode,
                                 mode == CdSectorMode.Mode2Form1 ? xaMetadata : null,
                                 xaUsage);
@@ -522,7 +574,8 @@ public sealed partial class Iso2BinService
                 throw new InvalidOperationException(
                     $"CUE layout consumed {inputBytesProcessed:N0} source payload bytes but expected {layout.InputBytes:N0} bytes.");
 
-            string cueText = GenerateOutputCue(sheet, Path.GetFileName(destination));
+            if(target is not null)targetVerification=await RepairCueDataTargetAsync(partial,dataOffset,dataSectors,target,xaMetadata is null,activity,cancellationToken);
+            string cueText = GenerateOutputCue(sheet, Path.GetFileName(destination),ignoreAudio?layout:null);
             await File.WriteAllTextAsync(cuePartial, cueText, new UTF8Encoding(false), cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -531,18 +584,18 @@ public sealed partial class Iso2BinService
 
             ReportXaUsage(activity, xaMetadata, xaUsage);
 
-            long outputBytes = checked(totalSectors * RawSectorSize);
+            long outputBytes = new FileInfo(destination).Length;
             activity?.Report($"Generated single-file CUE: {outputCue}");
             return new Iso2BinResult(
                 destination,
-                totalSectors,
+                outputBytes / RawSectorSize,
                 layout.InputBytes,
                 outputBytes,
                 CdSectorMode.Mode1,
                 false,
                 "CUE-defined mixed-mode conversion.",
                 outputCue,
-                layout.Tracks.Count);
+                layout.Tracks.Count){TargetVerification=targetVerification};
         }
         catch
         {
@@ -586,6 +639,7 @@ public sealed partial class Iso2BinService
         }
 
         public XaMetadataInspection Inspection { get; }
+        public bool HasNonMode2Sectors => _sectors.Values.Any(s => s.Mode != 2);
 
         public bool TryGet(long lba, out XaSectorMetadata metadata) => _sectors.TryGetValue(lba, out metadata);
     }
@@ -639,6 +693,8 @@ public sealed partial class Iso2BinService
         public int TrackLineIndex { get; }
         public CueFileEntry File { get; }
         public List<CueIndex> Indexes { get; } = new();
+        public int PregapFrames { get; set; }
+        public int PostgapFrames { get; set; }
         public int EarliestFrame => Indexes.Min(i => i.Frame);
     }
 

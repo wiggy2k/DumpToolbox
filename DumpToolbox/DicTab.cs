@@ -11,7 +11,8 @@ namespace DumpToolbox;
 
 public partial class MainWindow
 {
-    private readonly ObservableCollection<SkeletonTreeNode> _dicTreeRoots = new();
+    private readonly ObservableCollection<SkeletonTreeNode> _dicMatchedTreeRoots = new();
+    private readonly ObservableCollection<SkeletonTreeNode> _dicOutstandingTreeRoots = new();
     private readonly Dictionary<string, SkeletonTreeNode> _dicNodes = new(StringComparer.OrdinalIgnoreCase);
 
     private SkeletonInspectionResult? _dicInspection;
@@ -37,7 +38,8 @@ public partial class MainWindow
 
     private void InitializeDicTab()
     {
-        DicTree.ItemsSource = _dicTreeRoots;
+        DicMatchedTree.ItemsSource = _dicMatchedTreeRoots;
+        DicOutstandingTree.ItemsSource = _dicOutstandingTreeRoots;
         _dicLogPumpTask ??= Task.Run(() => DicLogPumpAsync(_dicLogPumpCts.Token));
     }
 
@@ -73,13 +75,29 @@ public partial class MainWindow
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("Disc image") { Patterns = new[] { "*.iso", "*.bin", "*.img" } },
+                new FilePickerFileType("Disc image") { Patterns = new[] { "*.iso", "*.bin", "*.img", "*.nrg", "*.mds", "*.mdf", "*.cdi" } },
                 FilePickerFileTypes.All
             }
         });
 
         if (files.Count > 0 && files[0].TryGetLocalPath() is { } path)
             DicDonorImageBox.Text = path;
+    }
+
+    private async void DicCompanionStampBrowseButton_Click(object? sender, RoutedEventArgs e)
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Choose optional companion stamp source",
+            AllowMultiple = false,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("Companion image or MKI stamp") { Patterns = new[] { "*.iso", "*.bin", "*.img", "*.txt" } },
+                FilePickerFileTypes.All
+            }
+        });
+        if (files.Count > 0 && files[0].TryGetLocalPath() is { } path)
+            DicCompanionStampBox.Text = path;
     }
 
     private async void DicOutputBrowseButton_Click(object? sender, RoutedEventArgs e)

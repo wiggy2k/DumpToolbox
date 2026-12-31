@@ -11,4 +11,5 @@ public sealed record MasteringEvidence(
     IReadOnlyList<long> SupplementaryDescriptorVolumeSpaceSizes,
     long SupplementaryVolumeSpaceSize,
     bool HasCeQuadratDirectoryLinkTable,
-    string JolietEscapeSequence = "");
+    string JolietEscapeSequence = "",
+    string DataPreparerIdentifier = "");

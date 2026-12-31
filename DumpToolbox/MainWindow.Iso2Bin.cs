@@ -15,6 +15,13 @@ namespace DumpToolbox;
 
 public partial class MainWindow : Window
 {
+    private async void IsoDicLogsBrowse_Click(object? sender, RoutedEventArgs e)
+    {
+        var folders=await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions{Title="Choose DIC log folder",AllowMultiple=false});
+        if(folders.Count>0&&folders[0].TryGetLocalPath() is { } path)IsoDicLogsBox.Text=path;
+    }
+    private void IsoDicLogsClear_Click(object? sender,RoutedEventArgs e)=>IsoDicLogsBox.Text=string.Empty;
+    private async void IsoIgnoreAudio_Click(object? sender, RoutedEventArgs e) => await InspectIsoInputsForUiAsync();
     private async void IsoInputBrowseButton_Click(object? sender, RoutedEventArgs e)
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -26,7 +33,8 @@ public partial class MainWindow : Window
         if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path)
             return;
 
-        IsoInputBox.Text = path;
+        if(Path.GetExtension(path).Equals(".cue",StringComparison.OrdinalIgnoreCase)){IsoCueBox.Text=path;IsoInputBox.Text=string.Empty;}
+        else IsoInputBox.Text = path;
         SetSuggestedIsoOutput(path, IsoCueBox.Text?.Trim());
         await InspectIsoInputsForUiAsync();
     }
@@ -47,9 +55,8 @@ public partial class MainWindow : Window
         IsoInputBox.Text = string.Empty;
         IsoInputBox.IsReadOnly = true;
         IsoInputBrowseButton.IsEnabled = false;
-        IsoTargetBox.Text = string.Empty;
-        IsoTargetBox.IsReadOnly = true;
-        IsoTargetClearButton.IsEnabled = false;
+        IsoTargetBox.IsReadOnly = false;
+        IsoTargetClearButton.IsEnabled = true;
 
         try
         {
@@ -105,10 +112,17 @@ public partial class MainWindow : Window
     }
 
 
+    private HashTarget? _isoImportedMetadataTarget;
     private async Task<(HashTarget? Target, RedumpDiscImportResult? Import)> ResolveOptionalIsoTargetAsync(string text)
     {
         if (!RedumpDiscImportService.TryParseDiscId(text, out int redumpDiscId))
-            return (ParseOptionalIsoTarget(text), null);
+        {
+            var parsed = ParseOptionalIsoTarget(text);
+            if (parsed is not null && _isoImportedMetadataTarget is { } prior && parsed.Size == prior.Size &&
+                parsed.Crc32 == prior.Crc32 && parsed.NormalizedMd5 == prior.NormalizedMd5 && parsed.NormalizedSha1 == prior.NormalizedSha1)
+                parsed = parsed with { PvdDates = prior.PvdDates };
+            return (parsed, null);
+        }
 
         SetWindowStatus($"ISO2BIN — retrieving Redump disc {redumpDiscId}");
         RedumpDiscImportResult import = await RedumpDiscImportService.ImportAsync(redumpDiscId);
@@ -146,9 +160,10 @@ public partial class MainWindow : Window
             throw new InvalidOperationException($"Redump disc {redumpDiscId} exposes {targets.Count} payload targets and ISO2BIN could not uniquely identify the data track.");
 
         IsoTargetBox.Text = selectedText;
-        HashTarget target = targets[0];
+        HashTarget target = targets[0] with { PvdDates = import.PvdDates };
         if (target.Size % Iso2BinService.RawSectorSize != 0)
             throw new InvalidOperationException($"Redump target size {target.Size:N0} is not an exact multiple of 2352 bytes.");
+        _isoImportedMetadataTarget = target;
         return (target, import);
     }
     private static HashTarget? ParseOptionalIsoTarget(string text)
@@ -216,6 +231,7 @@ public partial class MainWindow : Window
             }
         }
 
+        if(Path.GetFullPath(Path.Combine(directory,fileName)).Equals(Path.GetFullPath(inputPath),StringComparison.OrdinalIgnoreCase))fileName=stem+"_2352.bin";
         IsoOutputBox.Text = Path.Combine(directory, fileName);
     }
 
@@ -272,7 +288,7 @@ public partial class MainWindow : Window
         {
             if (!string.IsNullOrWhiteSpace(cue))
             {
-                CueInspectionResult inspection = await _iso2BinService.InspectCueAsync(cue);
+                CueInspectionResult inspection = await _iso2BinService.InspectCueAsync(cue,ignoreAudio:IsoIgnoreAudioCheckBox.IsChecked==true);
 
                 IsoInspectionText.Text = inspection.DetectionMessage;
                 return;
@@ -285,15 +301,15 @@ public partial class MainWindow : Window
             }
 
             IsoInspectionResult isoInspection = await _iso2BinService.InspectAsync(input);
-            string inspectionText = isoInspection.Is2048Aligned
+            string inspectionText = isoInspection.IsSupported
                 ? $"{isoInspection.InputBytes:N0} bytes = {isoInspection.SectorCount:N0} sectors. {isoInspection.DetectionMessage}"
                 : isoInspection.DetectionMessage;
             HashTarget? target = ParseOptionalIsoTarget(IsoTargetBox.Text ?? string.Empty);
-            if (target is not null && isoInspection.Is2048Aligned)
+            if (target is not null && isoInspection.IsSupported)
             {
                 long targetSectors = target.Size / Iso2BinService.RawSectorSize;
                 long delta = targetSectors - isoInspection.SectorCount;
-                inspectionText += delta switch
+                inspectionText += isoInspection.IsRaw2352&&delta!=0?" Raw target length differs; bounded recovery requires every supplied target hash to match.":delta switch
                 {
                     > 0 => $" Redump target requires {targetSectors:N0} sectors: append {delta:N0} empty 2048-byte sector(s).",
                     < 0 => $" Redump target requires {targetSectors:N0} sectors: remove {-delta:N0} trailing 2048-byte sector(s).",
@@ -339,15 +355,16 @@ public partial class MainWindow : Window
             RedumpDiscImportResult? redumpImport = isoTargetResolved.Import;
             string output = IsoOutputBox.Text?.Trim() ?? string.Empty;
 
-            if (!string.IsNullOrWhiteSpace(cue) && redumpTarget is not null)
-                throw new InvalidOperationException("The optional Redump target length adjustment is for ISO-only conversion and cannot be combined with a CUE.");
+            if(string.IsNullOrWhiteSpace(cue)&&Path.GetExtension(input).Equals(".cue",StringComparison.OrdinalIgnoreCase)){cue=input;IsoCueBox.Text=cue;}
+            if(IsoIgnoreAudioCheckBox.IsChecked==true&&string.IsNullOrWhiteSpace(cue))throw new InvalidOperationException("Ignoring audio requires a CUE so track boundaries are known.");
 
             string? redumpOutputFileName = redumpTarget?.OutputFileName;
-            if (!string.IsNullOrWhiteSpace(input) && !string.IsNullOrWhiteSpace(redumpOutputFileName))
+            if (string.IsNullOrWhiteSpace(cue) && !string.IsNullOrWhiteSpace(input) && !string.IsNullOrWhiteSpace(redumpOutputFileName))
             {
                 string targetFileName = Path.GetFileName(redumpOutputFileName);
                 string inputDirectory = Path.GetDirectoryName(Path.GetFullPath(input)) ?? Directory.GetCurrentDirectory();
                 string targetOutput = Path.Combine(inputDirectory, targetFileName);
+                if(targetOutput.Equals(Path.GetFullPath(input),StringComparison.OrdinalIgnoreCase))targetOutput=Path.Combine(inputDirectory,Path.GetFileNameWithoutExtension(input)+"_2352.bin");
                 if (string.IsNullOrWhiteSpace(output) || IsOrdinaryIsoOutputSuggestion(input, output))
                 {
                     output = targetOutput;
@@ -363,6 +380,8 @@ public partial class MainWindow : Window
             IsoLogBox.Text = string.Empty;
             if (redumpImport is not null)
                 AppendIsoLog($"REDUMP: imported disc {redumpImport.DiscId} — {redumpImport.DiscTitle}; selected data target {TargetName(redumpTarget!)}.");
+            if (redumpTarget?.PvdDates is { } dates)
+                AppendIsoLog($"REDUMP: {dates.Fields.Count} exact PVD date field(s) available for hash-verified metadata recovery.");
             AppendIsoLog($"Output: {output}");
             if (!string.IsNullOrWhiteSpace(xaMetadata))
             {
@@ -373,10 +392,11 @@ public partial class MainWindow : Window
             }
 
             bool cueMode = !string.IsNullOrWhiteSpace(cue);
+            bool rawInput = false;
 
             if (cueMode)
             {
-                CueInspectionResult inspection = await _iso2BinService.InspectCueAsync(cue);
+                CueInspectionResult inspection = await _iso2BinService.InspectCueAsync(cue,ignoreAudio:IsoIgnoreAudioCheckBox.IsChecked==true);
 
                 IsoInspectionText.Text = inspection.DetectionMessage;
 
@@ -396,15 +416,16 @@ public partial class MainWindow : Window
             else
             {
                 IsoInspectionResult inspection = await _iso2BinService.InspectAsync(input);
-                IsoInspectionText.Text = inspection.Is2048Aligned
+                rawInput=inspection.IsRaw2352;
+                IsoInspectionText.Text = inspection.IsSupported
                     ? $"{inspection.InputBytes:N0} bytes = {inspection.SectorCount:N0} sectors. {inspection.DetectionMessage}"
                     : inspection.DetectionMessage;
 
-                if (!inspection.Is2048Aligned)
+                if (!inspection.IsSupported)
                     throw new InvalidOperationException(inspection.DetectionMessage);
 
                 AppendIsoLog($"Input: {input}");
-                AppendIsoLog($"Input validated: {inspection.SectorCount:N0} sectors × 2048 bytes.");
+                AppendIsoLog($"Input validated: {inspection.SectorCount:N0} sectors × {inspection.InputSectorSize} bytes.");
                 if (redumpTarget is not null)
                     AppendIsoLog($"Target: {TargetName(redumpTarget)} — {redumpTarget.Size:N0} bytes, CRC32={redumpTarget.Crc32Hex}, MD5={redumpTarget.NormalizedMd5 ?? "(none)"}" +
                                  (redumpTarget.NormalizedSha1 is null ? string.Empty : $", SHA-1={redumpTarget.NormalizedSha1}"));
@@ -434,7 +455,14 @@ public partial class MainWindow : Window
             var activity = new Progress<string>(AppendIsoLog);
             Iso2BinResult result;
 
-            if (cueMode)
+            if (!string.IsNullOrWhiteSpace(IsoDicLogsBox.Text))
+            {
+                var selected=IsoModeBox.SelectedIndex switch{1=>Iso2BinModeSelection.Mode1,2=>Iso2BinModeSelection.Mode2Form1,_=>Iso2BinModeSelection.Auto};
+                result=await _iso2BinService.ConvertWithDicLogsAsync(cueMode?cue:input,output,IsoDicLogsBox.Text.Trim(),selected,
+                    redumpTarget,string.IsNullOrWhiteSpace(xaMetadata)?null:xaMetadata,IsoIgnoreAudioCheckBox.IsChecked==true,
+                    progress,activity,_iso2BinCts.Token);
+            }
+            else if (cueMode)
             {
                 result = await _iso2BinService.ConvertCueAsync(
                     cue,
@@ -442,7 +470,9 @@ public partial class MainWindow : Window
                     string.IsNullOrWhiteSpace(xaMetadata) ? null : xaMetadata,
                     progress,
                     activity,
-                    _iso2BinCts.Token);
+                    _iso2BinCts.Token,
+                    target:redumpTarget,
+                    ignoreAudio:IsoIgnoreAudioCheckBox.IsChecked==true);
             }
             else
             {
@@ -469,11 +499,16 @@ public partial class MainWindow : Window
             IsoProgressText.Text = $"Complete — {result.SectorCount:N0} sectors";
             AppendIsoLog($"Complete in {stopwatch.Elapsed}.");
 
-            if (!cueMode)
+            if (!cueMode && !rawInput)
                 AppendIsoLog($"Mode: {Iso2BinService.FormatMode(result.Mode)}.");
 
             AppendIsoLog($"Wrote {result.OutputBytes:N0} bytes ({result.SectorCount:N0} × 2352) to: {result.OutputPath}");
-            if (!cueMode && redumpTarget is not null)
+            if(result.TargetVerification is { } checkedTarget)
+            {
+                AppendIsoLog($"Data target: {checkedTarget.Bytes:N0} bytes at output offset {checkedTarget.OutputOffset:N0}; CRC32 {checkedTarget.Crc32}; MD5 {checkedTarget.Md5}; SHA-1 {checkedTarget.Sha1}.");
+                AppendIsoLog(checkedTarget.Matched?(cueMode?"*** REDUMP DATA-TRACK TARGET MATCHED ***":"*** REDUMP TARGET MATCHED ***"):"Target verification: MISMATCH; no unverified repair was accepted.");
+            }
+            else if (!cueMode && redumpTarget is not null)
             {
                 string? expectedMd5 = redumpTarget.NormalizedMd5;
                 string? expectedSha1 = redumpTarget.NormalizedSha1;
@@ -527,6 +562,10 @@ public partial class MainWindow : Window
 
     private void SetIso2BinRunning(bool running)
     {
+        IsoDicLogsBox.IsReadOnly=running;
+        IsoDicLogsBrowseButton.IsEnabled=!running;
+        IsoDicLogsClearButton.IsEnabled=!running;
+        IsoIgnoreAudioCheckBox.IsEnabled=!running;
         IsoConvertButton.IsEnabled = !running;
         IsoCancelButton.IsEnabled = running;
         bool cueMode = !string.IsNullOrWhiteSpace(IsoCueBox.Text);
@@ -539,8 +578,8 @@ public partial class MainWindow : Window
         IsoInputBox.IsReadOnly = running || cueMode;
         IsoCueBox.IsReadOnly = running;
         IsoXaMetadataBox.IsReadOnly = running;
-        IsoTargetBox.IsReadOnly = running || cueMode;
-        IsoTargetClearButton.IsEnabled = !running && !cueMode;
+        IsoTargetBox.IsReadOnly = running;
+        IsoTargetClearButton.IsEnabled = !running;
         IsoOutputBox.IsReadOnly = running;
         IsoModeBox.IsEnabled = !running && string.IsNullOrWhiteSpace(IsoCueBox.Text);
         IsoSendToFindCrcsCheckBox.IsEnabled = !running;

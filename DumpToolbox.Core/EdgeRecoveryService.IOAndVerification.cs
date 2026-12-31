@@ -453,6 +453,7 @@ public sealed partial class EdgeRecoveryService
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        using var sha1 = target.NormalizedSha1 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         uint crc = 0;
         try
         {
@@ -464,11 +465,14 @@ public sealed partial class EdgeRecoveryService
                 cancellationToken.ThrowIfCancellationRequested();
                 crc = Crc32.Compute(buffer.AsSpan(0, got), crc);
                 md5.AppendData(buffer, 0, got);
+                sha1?.AppendData(buffer, 0, got);
             }
             md5Hex = Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant();
             string? expectedMd5 = target.NormalizedMd5;
+            string? sha1Hex = sha1 is null ? null : Convert.ToHexString(sha1.GetHashAndReset());
             return crc == target.Crc32 &&
-                   (expectedMd5 is null || expectedMd5.Equals(md5Hex, StringComparison.OrdinalIgnoreCase));
+                   (expectedMd5 is null || expectedMd5.Equals(md5Hex, StringComparison.OrdinalIgnoreCase)) &&
+                   (target.NormalizedSha1 is null || target.NormalizedSha1.Equals(sha1Hex, StringComparison.OrdinalIgnoreCase));
         }
         finally
         {

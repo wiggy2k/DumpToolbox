@@ -12,6 +12,11 @@ public static class Crc32
     private const uint Polynomial = 0xEDB88320u;
     private static readonly uint[][] Tables = BuildTables();
 
+    // Unfinalized IEEE state, for linear byte-by-byte boundary searches.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static uint UpdateRawByte(uint state, byte value)
+        => Tables[0][(state ^ value) & 0xFF] ^ (state >> 8);
+
     public static uint Compute(ReadOnlySpan<byte> data, uint crc = 0)
     {
         crc ^= 0xFFFFFFFFu;

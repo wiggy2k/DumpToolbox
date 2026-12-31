@@ -14,6 +14,7 @@ public static class MasteringProfileDetector
         JolietStandardProfileRule.TryApply(evidence, builder);
         RoxioBurnEngineProfileRule.TryApply(evidence, builder);
         EasyCdCreatorProfileRule.TryApply(evidence, builder);
+        ImapiProfileRule.TryApply(evidence, builder);
         DuplicatePvd150ProfileRule.TryApply(evidence, builder);
         CeQuadratProfileRule.TryApply(evidence, builder);
         return builder.Build();

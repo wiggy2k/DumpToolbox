@@ -13,107 +13,96 @@ public partial class MainWindow
 {
     private void BuildDicTree(SkeletonInspectionResult inspection)
     {
-        _dicTreeRoots.Clear();
+        _dicMatchedTreeRoots.Clear();
+        _dicOutstandingTreeRoots.Clear();
         _dicNodes.Clear();
 
-        var rootFolders = new Dictionary<string, SkeletonTreeNode>(StringComparer.OrdinalIgnoreCase);
-        foreach (SkeletonContentEntry entry in inspection.Entries.Where(e => e.SpecialKind == SkeletonSpecialKind.None))
+        bool IsReady(SkeletonContentEntry entry) => entry.CanRestore &&
+            (_dicAppliedEntries.Contains(entry.Path) || _dicMatches.ContainsKey(entry.Path) ||
+             entry.IsEmpty || !entry.RequiresSource);
+
+        SkeletonContentEntry[] ready = inspection.Entries.Where(IsReady).ToArray();
+        SkeletonContentEntry[] outstanding = inspection.Entries.Where(entry => !IsReady(entry)).ToArray();
+        BuildDicTreeGroup(_dicMatchedTreeRoots, ready);
+        BuildDicTreeGroup(_dicOutstandingTreeRoots, outstanding);
+        int needed = outstanding.Count(IsRequiredDicSourceEntry);
+        DicMatchedTreeHeading.Text = $"Have / ready — {ready.Length:N0}";
+        DicOutstandingTreeHeading.Text = $"Need / unknown — {needed:N0} needed, {outstanding.Length - needed:N0} unknown";
+    }
+
+    private void BuildDicTreeGroup(
+        ObservableCollection<SkeletonTreeNode> roots,
+        IReadOnlyList<SkeletonContentEntry> entries)
+    {
+        var folders = new Dictionary<string, SkeletonTreeNode>(StringComparer.OrdinalIgnoreCase);
+        foreach (SkeletonContentEntry entry in entries.Where(entry => !entry.IsSpecial))
         {
             string[] parts = entry.Path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 0)
                 continue;
-
-            ObservableCollection<SkeletonTreeNode> children = _dicTreeRoots;
+            ObservableCollection<SkeletonTreeNode> children = roots;
             string accumulated = string.Empty;
-            for (int i = 0; i < parts.Length - 1; i++)
+            foreach (string part in parts[..^1])
             {
-                accumulated += "/" + parts[i];
-                if (!rootFolders.TryGetValue(accumulated, out SkeletonTreeNode? folder))
+                accumulated += "/" + part;
+                if (!folders.TryGetValue(accumulated, out SkeletonTreeNode? folder))
                 {
-                    folder = new SkeletonTreeNode(parts[i]);
-                    rootFolders[accumulated] = folder;
+                    folder = new SkeletonTreeNode(part);
+                    folders.Add(accumulated, folder);
                     children.Add(folder);
                 }
                 children = folder.Children;
             }
-
-            var fileNode = new SkeletonTreeNode(parts[^1], entry);
-            SetInitialDicNodeStatus(fileNode, entry);
-            children.Add(fileNode);
-            _dicNodes[entry.Path] = fileNode;
+            var node = new SkeletonTreeNode(parts[^1], entry);
+            SetDicNodeStatus(node, entry);
+            children.Add(node);
+            _dicNodes[entry.Path] = node;
         }
-
-        SortSkeletonTreeNodes(_dicTreeRoots);
-
-        SkeletonContentEntry[] special = inspection.Entries.Where(e => e.SpecialKind != SkeletonSpecialKind.None).ToArray();
-        if (special.Length > 0)
+        SortSkeletonTreeNodes(roots);
+        SkeletonContentEntry[] special = entries.Where(entry => entry.IsSpecial).ToArray();
+        if (special.Length == 0)
+            return;
+        var specialRoot = new SkeletonTreeNode("[Special / metadata entries]");
+        foreach (SkeletonContentEntry entry in special)
         {
-            var specialRoot = new SkeletonTreeNode("[Special / metadata entries]");
-            foreach (SkeletonContentEntry entry in special)
-            {
-                var node = new SkeletonTreeNode(entry.Path, entry);
-                SetInitialDicNodeStatus(node, entry);
-                specialRoot.Children.Add(node);
-                _dicNodes[entry.Path] = node;
-            }
-            _dicTreeRoots.Add(specialRoot);
+            var node = new SkeletonTreeNode(entry.Path.Trim('/'), entry);
+            SetDicNodeStatus(node, entry);
+            specialRoot.Children.Add(node);
+            _dicNodes[entry.Path] = node;
         }
+        SortSkeletonTreeNodes(specialRoot.Children);
+        roots.Add(specialRoot);
     }
 
-    private static void SetInitialDicNodeStatus(SkeletonTreeNode node, SkeletonContentEntry entry)
+    private void SetDicNodeStatus(SkeletonTreeNode node, SkeletonContentEntry entry)
     {
         node.SourcePath = null;
-        if (!entry.CanRestore)
-            node.Status = "!";
-        else if (entry.IsEmpty)
-            node.Status = "✓0";
-        else if (entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                 string.Equals(entry.Sha1, SkeletonResurrectionService.ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase))
-            node.Status = "✓0";
-        else if (entry.RequiresSource)
-            node.Status = "○";
-        else
-            node.Status = "?";
-    }
-
-    private void ResetDicMatchStatuses()
-    {
-        if (_dicInspection is null)
-            return;
-
-        foreach (SkeletonContentEntry entry in _dicInspection.Entries)
+        if (_dicAppliedEntries.Contains(entry.Path))
         {
-            if (_dicNodes.TryGetValue(entry.Path, out SkeletonTreeNode? node))
-                SetInitialDicNodeStatus(node, entry);
+            node.Status = "✓ RESTORED";
+            node.SourcePath = _dicState?.LastOutputPath;
         }
+        else if (_dicMatches.TryGetValue(entry.Path, out SkeletonSourceMatch? match))
+        {
+            node.Status = "✓ MATCH";
+            node.SourcePath = match.SourcePath;
+        }
+        else if (!entry.CanRestore)
+            node.Status = "? UNAVAILABLE";
+        else if (entry.IsEmpty)
+            node.Status = "✓ EMPTY";
+        else if (!entry.RequiresSource)
+            node.Status = "✓ PRESERVED";
+        else
+            node.Status = "✗ STILL NEEDED";
     }
+
+    private void ResetDicMatchStatuses() => MarkDicMissingStatuses();
 
     private void MarkDicMissingStatuses()
     {
-        if (_dicInspection is null)
-            return;
-
-        foreach (SkeletonContentEntry entry in _dicInspection.Entries)
-        {
-            if (!_dicNodes.TryGetValue(entry.Path, out SkeletonTreeNode? node))
-                continue;
-
-            if (_dicAppliedEntries.Contains(entry.Path))
-            {
-                node.Status = "✓R";
-                node.SourcePath = _dicState?.LastOutputPath;
-            }
-            else if (_dicMatches.TryGetValue(entry.Path, out SkeletonSourceMatch? match))
-            {
-                node.Status = "✓";
-                node.SourcePath = match.SourcePath;
-            }
-            else if (IsRequiredDicSourceEntry(entry))
-            {
-                node.Status = "✗";
-                node.SourcePath = null;
-            }
-        }
+        if (_dicInspection is not null)
+            BuildDicTree(_dicInspection);
     }
 
     private static bool IsRequiredDicSourceEntry(SkeletonContentEntry entry)
@@ -132,6 +121,7 @@ public partial class MainWindow
         DicLogBrowseButton.IsEnabled = !running;
         DicSourceBrowseButton.IsEnabled = !running;
         DicDonorBrowseButton.IsEnabled = !running;
+        DicCompanionStampBrowseButton.IsEnabled = !running;
         DicOutputBrowseButton.IsEnabled = !running;
         DicLoadButton.IsEnabled = !running;
         DicAllowMissingCheckBox.IsEnabled = !running;
@@ -141,6 +131,7 @@ public partial class MainWindow
         DicLogPathBox.IsReadOnly = running;
         DicSourceFolderBox.IsReadOnly = running;
         DicDonorImageBox.IsReadOnly = running;
+        DicCompanionStampBox.IsReadOnly = running;
         DicOutputBox.IsReadOnly = running;
 
         if (running)
@@ -158,7 +149,9 @@ public partial class MainWindow
         bool donorRequirementsRequired = _dicInspection?.DonorRequirements?.Any(requirement => requirement.BlocksResurrection) == true;
         DicMatchButton.IsEnabled = loaded;
         DicDonorScanButton.IsEnabled = loaded;
-        DicResurrectButton.IsEnabled = loaded && (!donorRequirementsRequired || _dicDonorRequirementsSatisfied);
+        bool duplicateSourcesAvailable = loaded && _dicInspection is { } inspection &&
+            DicDuplicateRecordSourceRecoveryService.CanAttempt(inspection, _dicMatches, DicSourceFolderBox.Text?.Trim() ?? "");
+        DicResurrectButton.IsEnabled = loaded && (!donorRequirementsRequired || _dicDonorRequirementsSatisfied || duplicateSourcesAvailable);
         DicClearStateButton.IsEnabled = loaded && !string.IsNullOrWhiteSpace(_dicStatePath);
     }
 

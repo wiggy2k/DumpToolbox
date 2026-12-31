@@ -473,7 +473,8 @@ public sealed partial class DicLogImportService
         long sectorCount,
         IReadOnlyDictionary<long, byte[]> metadata,
         IProgress<DicImportProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long firstLba = 0)
     {
         string partial = outputPath + ".partial";
         TryDelete(partial);
@@ -491,7 +492,7 @@ public sealed partial class DicLogImportService
                 partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 4 * 1024 * 1024, FileOptions.SequentialScan))
             {
-                for (long blockStart = 0; blockStart < sectorCount; blockStart += sectorsPerBlock)
+                for (long blockStart = firstLba; blockStart < sectorCount; blockStart += sectorsPerBlock)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     int sectorsThisBlock = (int)Math.Min((long)sectorsPerBlock, sectorCount - blockStart);
@@ -536,7 +537,8 @@ public sealed partial class DicLogImportService
         CancellationToken cancellationToken,
         out int mode1Count,
         out int mode2Form1Count,
-        out int mode2Form2Count)
+        out int mode2Form2Count,
+        long firstLba = 0)
     {
         string partial = outputPath + ".partial";
         TryDelete(partial);
@@ -566,7 +568,7 @@ public sealed partial class DicLogImportService
                 4 * 1024 * 1024,
                 FileOptions.SequentialScan))
             {
-                for (long blockStart = 0; blockStart < sectorCount; blockStart += sectorsPerBlock)
+                for (long blockStart = firstLba; blockStart < sectorCount; blockStart += sectorsPerBlock)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     int sectorsThisBlock = (int)Math.Min((long)sectorsPerBlock, sectorCount - blockStart);
@@ -608,6 +610,8 @@ public sealed partial class DicLogImportService
                                     payload,
                                     sector,
                                     layout.RawHeaderOverride);
+                                if (layout.Mode1ReservedBytes is { Length: 8 } reserved)
+                                    SkeletonResurrectionService.ApplyMode1ReservedBytes(sector, reserved);
                                 Interlocked.Increment(ref mode1);
                             }
                             else if (layout.Mode == 2 && layout.Form == 2)
@@ -860,9 +864,11 @@ public sealed partial class DicLogImportService
     private static bool IsSpecialDirectoryIdentifier(string identifier)
         => identifier.Length == 1 && (identifier[0] == '\0' || identifier[0] == '\x01');
 
-    private static string NormalizeIsoPath(string path)
+    private static string NormalizeIsoPath(string path) => NormalizeIsoPath(path, false);
+
+    private static string NormalizeIsoPath(string path, bool preserveTerminalNull)
     {
-        string value = path.Replace('\\', '/').Trim();
+        string value = preserveTerminalNull ? path.Replace('\\', '/').Trim('\r', '\n') : path.Replace('\\', '/').Trim('\0', '\r', '\n');
         value = Regex.Replace(value, @";\d+(?=/|$)", string.Empty);
         if (!value.StartsWith('/')) value = "/" + value;
         while (value.Contains("//", StringComparison.Ordinal))

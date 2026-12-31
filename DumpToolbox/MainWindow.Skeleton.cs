@@ -78,7 +78,7 @@ public partial class MainWindow : Window
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("Disc images") { Patterns = new[] { "*.iso", "*.bin", "*.img" } },
+                new FilePickerFileType("Disc images") { Patterns = new[] { "*.iso", "*.bin", "*.img", "*.nrg", "*.mds", "*.mdf", "*.cdi" } },
                 FilePickerFileTypes.All
             }
         });
@@ -208,13 +208,16 @@ public partial class MainWindow : Window
 
             bool hasManifestWarnings = inspection.MissingHashEntryCount > 0 || inspection.UnmappedHashEntryCount > 0;
             bool hasNeroNriWarnings = inspection.NeroNriWarnings.Count > 0;
+            bool hasInspectionWarnings = inspection.InspectionWarnings.Count > 0;
             bool hasBlockedToastHybrid = HasUnresolvedToastHfsEvidence(inspection);
             UpdateSkeletonInspectionSummary(inspection);
-            SkeletonProgressText.Text = hasManifestWarnings || hasNeroNriWarnings || hasBlockedToastHybrid
+            SkeletonProgressText.Text = hasManifestWarnings || hasNeroNriWarnings || hasInspectionWarnings || hasBlockedToastHybrid
                 ? "Loaded with warning"
                 : "Loaded";
             AppendSkeletonLog($"Detected {kind}.");
             AppendSkeletonLog($"ISO9660 volume: {inspection.VolumeIdentifier}");
+            foreach (string warning in inspection.InspectionWarnings)
+                AppendSkeletonLog("WARNING: " + warning);
             AppendSkeletonLog($"ISO files: {normalFiles:N0}; manifest entries: {inspection.HashEntryCount:N0}; unmapped hashes: {inspection.UnmappedHashEntryCount:N0}.");
             if (inspection.EmptyFilesWithInferredSha1.Count > 0)
             {
@@ -283,7 +286,7 @@ public partial class MainWindow : Window
                     AppendSkeletonLog($"  ...and {ignoredEntries.Length - 100:N0} more.");
             }
 
-            if (hasManifestWarnings || hasNeroNriWarnings)
+            if (hasManifestWarnings || hasNeroNriWarnings || hasInspectionWarnings)
             {
                 string? manifestWarning = inspection.MissingHashEntryCount > 0 && inspection.UnmappedHashEntryCount > 0
                     ? $"The .hash file is missing entries for {inspection.MissingHashEntryCount:N0} file(s) listed in the skeleton and contains {inspection.UnmappedHashEntryCount:N0} unused entry/entries. The unused entries will be ignored."
@@ -294,6 +297,7 @@ public partial class MainWindow : Window
                             : null;
 
                 var warningParts = new List<string>();
+                warningParts.AddRange(inspection.InspectionWarnings);
                 if (manifestWarning is not null)
                     warningParts.Add(manifestWarning);
                 warningParts.AddRange(inspection.NeroNriWarnings);

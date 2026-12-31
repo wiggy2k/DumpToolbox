@@ -31,12 +31,34 @@ public sealed partial class SkeletonResurrectionService
         "The Personal RomMaker (PC RomMaker V1.53)",
         "The Personal RomMaker (Windows V2.01)",
         "The Personal RomMaker (32-bit Windows 95 V4.20)",
-        "The Personal RomMaker (32-bit Windows 95 V4.10)"
+        "The Personal RomMaker (32-bit Windows 95 V4.10)",
+        "Produced by Meridian Data, Inc. Personal Scribe v1.2a  copyright 1991-1993"
     ];
 
-    // The Macintosh RomMaker corpus uses a small set of physical-media block counts.
-    // The remainder of the partition geometry is recovered from the surviving HFS MDB
-    // and ISO volume size, then the complete 32 KiB candidate is verified by SHA-1.
+    internal static IReadOnlyList<string> KnownRepeatedSystemAreaTexts => KnownRomMakerSectorTexts;
+
+    // Parameterize only the version field of an independently supported format.
+    // Values are checksum-selected candidates, not a list of documented releases.
+    internal static IEnumerable<(string Version, string Text)> PersonalScribeVersionCandidates()
+    {
+        var seen = new HashSet<string>(KnownRomMakerSectorTexts, StringComparer.Ordinal);
+        foreach (string canonical in KnownRomMakerSectorTexts.Where(t => t.StartsWith("Produced by Meridian Data, Inc. Personal Scribe v", StringComparison.Ordinal)))
+        {
+            var version = System.Text.RegularExpressions.Regex.Match(canonical, @"(?<=Scribe v)\d+\.\d+([a-z]?)");
+            if (!version.Success) continue;
+            foreach (int major in Enumerable.Range(0, 10))
+            foreach (int minor in Enumerable.Range(0, 10))
+            foreach (string patch in new[] { "", version.Groups[1].Value }.Distinct(StringComparer.Ordinal))
+            {
+                string field = $"{major}.{minor}{patch}";
+                string text = canonical[..version.Index] + field + canonical[(version.Index + version.Length)..];
+                if (seen.Add(text)) yield return (field, text);
+            }
+        }
+    }
+
+    // Try supported RomMaker media block counts. Derive other partition geometry from the HFS MDB and ISO
+    // volume size, then verify the complete 32 KiB area by SHA-1.
     private static readonly uint[] KnownMacintoshDdmBlockCounts =
     [
         1_308_929,
@@ -223,7 +245,7 @@ public sealed partial class SkeletonResurrectionService
         return null;
     }
 
-    internal static byte[] BuildRepeatedTextSystemArea(string text, int firstSector)
+    internal static byte[] BuildRepeatedTextSystemArea(string text, int firstSector, bool appendLineFeed = false)
     {
         if (firstSector is < 0 or >= SystemAreaSectors)
             throw new ArgumentOutOfRangeException(nameof(firstSector));
@@ -231,7 +253,7 @@ public sealed partial class SkeletonResurrectionService
         // The Macintosh 1.02 writer appends a line-feed; the PC/Windows variants do
         // not. That byte is part of the known sector hash, not display whitespace.
         byte[] sector = Encoding.ASCII.GetBytes(
-            text.Equals(MacintoshRomMaker102, StringComparison.Ordinal) ? text + "\n" : text);
+            appendLineFeed || text.Equals(MacintoshRomMaker102, StringComparison.Ordinal) ? text + "\n" : text);
         if (sector.Length > CookedSectorSize)
             throw new ArgumentException("The known system-area text does not fit in one sector.", nameof(text));
 

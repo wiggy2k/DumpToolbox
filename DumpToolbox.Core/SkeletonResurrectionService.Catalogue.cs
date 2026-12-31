@@ -14,11 +14,22 @@ public sealed partial class SkeletonResurrectionService
         IsoTree tree;
         try
         {
+            byte[] descriptor = await reader.ReadForm1SectorAsync(reader.BaseLba + 16, cancellationToken).ConfigureAwait(false);
+            if (descriptor.AsSpan(9, 5).SequenceEqual("CDROM"u8) && descriptor[8] == 1 && descriptor[14] == 1)
+                return await ScanHighSierraContentsAsync(reader, descriptor, cancellationToken).ConfigureAwait(false);
             tree = await ReadIsoTreeAsync(reader, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or EndOfStreamException)
         {
-            return await ScanUdfImageContentsForCatalogueAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await ScanUdfImageContentsForCatalogueAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidDataException)
+            {
+                // Preserve the ISO failure so the catalogue can try its archive-reader fallback.
+            }
+            throw;
         }
         IReadOnlyList<IsoFileExtent> scanFiles = IncludeVerifiedNeroProjects(tree);
         var files = new List<SkeletoolCatalogueImageFile>(scanFiles.Count);
