@@ -384,7 +384,11 @@ public sealed partial class Iso2BinService
             cancellationToken.ThrowIfCancellationRequested();
             bool datesMatched = target?.PvdDates is not null &&
                 await TryRawPvdDatesAsync(partial, target, tryTargetProfiles, false, activity, cancellationToken) is not null;
-            bool runoutMatched = datesMatched || tryTargetProfiles && target is not null && xaMetadata is null &&
+            bool ceQuadratMatched = !datesMatched && tryTargetProfiles && target is not null && xaMetadata is null &&
+                modeSelection != Iso2BinModeSelection.Mode1 &&
+                await TryMatchCeQuadratAsync(partial, outputSectorCount, mode, target, activity, cancellationToken);
+            if (ceQuadratMatched) mode = CdSectorMode.Mode2Form1;
+            bool runoutMatched = datesMatched || ceQuadratMatched || tryTargetProfiles && target is not null && xaMetadata is null &&
                 await TryMatchScrambledRunoutAsync(partial, outputSectorCount, mode, target, activity, cancellationToken);
             if (tryTargetProfiles && !runoutMatched && target is not null && mode == CdSectorMode.Mode1 && xaMetadata is null)
                 await TryMatchMode1ReservedTargetAsync(partial, outputSectorCount, target, activity, cancellationToken);

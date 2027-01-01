@@ -245,7 +245,7 @@ public sealed class Iso2BinXaProfilePolicyTests : IDisposable
         for(int i=0;i<cooked.Length/2048;i++){metadata[i*2352+15]=2;cooked.AsSpan(i*2048,2048).CopyTo(metadata.AsSpan(i*2352+24));}
         await File.WriteAllBytesAsync(path,metadata);
         var method=typeof(Iso2BinService).GetMethod("ReadXaFilesystemProfilesAsync",BindingFlags.Static|BindingFlags.NonPublic)!;
-        var task=(Task)method.Invoke(null,[path,cooked.Length/2048,null,CancellationToken.None,extended])!;await task;
+        var task=(Task)method.Invoke(null,[path,cooked.Length/2048,null,CancellationToken.None,extended,false])!;await task;
         return ((IEnumerable)task.GetType().GetProperty("Result")!.GetValue(task)!).Cast<object>()
             .Select(p=>new Map((string)p.GetType().GetProperty("Name")!.GetValue(p)!,
                 (byte[])p.GetType().GetProperty("Submodes")!.GetValue(p)!)).ToArray();

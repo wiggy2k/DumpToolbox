@@ -51,6 +51,7 @@ public partial class MainWindow : Window
     private void FindCrcsCueClearButton_Click(object? sender, RoutedEventArgs e)
     {
         FindCrcsCueBox.Text = string.Empty;
+        FindCrcsMode0LayoutBox.Text = string.Empty;
         _findCrcsCueAnalysis = null;
         // Edge repair and partial inspection can still operate in the safe
         // no-CUE two-target singleton case. Only the pregap correction is
@@ -152,6 +153,7 @@ public partial class MainWindow : Window
             const int alignment = 1;
             bool audioEdgeRepairRequested = FindCrcsEdgeRepairCheckBox.IsChecked == true;
             bool pregapScrambleRequested = FindCrcsPregapScrambleCheckBox.IsChecked == true;
+            string? mode0Layout = FindCrcsMode0LayoutBox.Text;
             bool savePartialFilesRequested = FindCrcsSavePartialCheckBox.IsChecked == true;
 
             string cuePath = FindCrcsCueBox.Text?.Trim() ?? string.Empty;
@@ -289,7 +291,7 @@ public partial class MainWindow : Window
                 int track2TargetIndex = ResolveFindCrcsTargetIndex(cue, targets, 2);
                 long? cueSuggestedOffset = GetFindCrcsCueSuggestedTrackOffset(cue, track2, filePath);
                 AppendFindCrcsLog(
-                    $"Track 02 pregap scramble option enabled: correcting empty data sectors within the {track2.FileBackedPregapFrames:N0}-sector physical pregap, then running a 1-byte FindCRCs search for the Track 02 boundary.");
+                    $"Track 02 pregap scramble option enabled: checking Mode 0 layouts and empty data sectors within the {track2.FileBackedPregapFrames:N0}-sector physical pregap, then running a 1-byte FindCRCs search for the Track 02 boundary.");
                 var scrambleActivity = new Progress<string>(AppendFindCrcsLog);
                 PregapScrambleOutcome scramble = await _cdPregapScrambleService.TryRepairTrack2Async(
                     filePath,
@@ -300,7 +302,8 @@ public partial class MainWindow : Window
                     cueSuggestedOffset,
                     mirroredAudioEdgeShiftBytes,
                     scrambleActivity,
-                    _findCrcsCts.Token);
+                    _findCrcsCts.Token,
+                    mode0Layout);
 
                 if (scramble.Fixed && scramble.Result is not null)
                 {

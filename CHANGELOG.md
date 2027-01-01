@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.9.012 — 2027-01-01
+
+### FindCRCs
+
+- Recover mixed-mode Track 02 pregaps containing scrambled or unscrambled Mode 0 sectors with zeroed or disc MSF addresses. FindCRCs uses the matched start of Track 03 to align the audio independently of the data track.
+- Automatic recovery checks every encoding combination across the first 12 eligible sectors, plus longer repeating layouts and runs with a single encoding change. Use the optional **Mode 0 layout** field to specify any sequence within the file-backed pregap.
+- Mode 0 recovery preserves other audio and data. It requires CRC32 and at least one of MD5 or SHA-1, and verifies every supplied hash before saving the recovered track.
+
+### ISO2BIN
+
+- Added Easy CD Creator 4 recovery for directory end markers that depend on directory size and padding.
+- Added CD-Bridge recovery for volumes that reference whole files on later tracks. ISO2BIN checks both generated and zero EDC for the blank Form 2 ending.
+- Added CeQuadrat XA recovery for extended post-volume headers and two supported track endings. Auto can identify these layouts even when the CD-XA marker is absent.
+
 ## 0.9.011 — 2027-01-01
 
 ### SkeleTool

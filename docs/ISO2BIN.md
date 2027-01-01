@@ -38,6 +38,12 @@ Failed trials retain the original raw bytes. For a length difference of up to 15
 
 XA filesystem profiles retain valid empty-file allocation markers. An out-of-range pointer on a zero-length ordinary file is treated as a dummy pointer rather than an allocated sector; the original filesystem bytes are preserved. Nonempty files and directories still require valid extents before an allocation-based profile can run.
 
+When you supply a target, ISO2BIN also checks these XA layouts.
+
+- Easy CD Creator 4 can mark the end of a directory that has one trailing blank sector. ISO2BIN groups directories by allocated size and can adjust one marker in a two-sector directory.
+- CD-Bridge volumes can reference files stored entirely on later tracks. ISO2BIN preserves those records and checks for ten blank Form 1 sectors before a blank Form 2 ending, with or without EDC. Directory and path table extents must stay within the track.
+- CeQuadrat volumes can retain their XA subheader for 300 blank sectors after the declared volume, followed by two Form 1 or 152 Form 2 sectors. Auto can detect this layout even when the CD-XA marker is absent.
+
 The complete input is treated as one cooked data track.
 
 - **Auto** looks for ISO9660 descriptors and the `CD-XA001` marker. XA-marked images use Mode 2 Form 1; other or ambiguous images use Mode 1.

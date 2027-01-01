@@ -7,7 +7,8 @@ namespace DumpToolbox.Core;
 public sealed partial class Iso2BinService
 {
     private sealed record XaSubmodeProfile(string Name, byte[] Submodes, int VolumeSectors = 0,
-        int[]? FileEnds = null, int[]? RecordEnds = null, int[]? ExtentBoundaries = null);
+        int[]? FileEnds = null, int[]? RecordEnds = null, int[]? ExtentBoundaries = null,
+        XaDirectory[]? MarkerDirectories = null, int BridgeTail = 0);
 
     private sealed class XaDirectory(int start, int count, bool primary, bool lastSectorHasData, int occupiedCount)
     {
@@ -25,7 +26,7 @@ public sealed partial class Iso2BinService
 
     // Accept Easy CD Creator subheader profiles only after all supplied image hashes match.
     private static async Task<IEnumerable<XaSubmodeProfile>> ReadXaFilesystemProfilesAsync(
-        string path, int sectors, IProgress<string>? activity, CancellationToken ct, bool extended = false)
+        string path, int sectors, IProgress<string>? activity, CancellationToken ct, bool extended = false, bool targeted = false)
     {
         if (sectors < 17) return [];
         try
@@ -45,6 +46,9 @@ public sealed partial class Iso2BinService
             int addressBias = await InferXaAddressBiasAsync(path, sectors, ct);
             int Physical(int location) => location == 0 ? 0 : checked(location - addressBias);
             int volumeSectors = Le32(descriptors.First(d => d.Data[0] == 1).Data, 80);
+            bool bridge = targeted && addressBias == 0 && volumeSectors > sectors &&
+                descriptors.First(d => d.Data[0] == 1).Data.AsSpan(8, 32).StartsWith("CD-RTOS CD-BRIDGE"u8);
+            bool externalFiles = false;
             byte[] systemPayload = await Payload(0, 16 * CookedSectorSize);
             bool blankSystemArea = systemPayload.AsSpan().IndexOfAnyExcept((byte)0) < 0;
             var hfsRanges = await ReadHfsRanges();
@@ -97,6 +101,26 @@ public sealed partial class Iso2BinService
                 .Concat(directories.Values.SelectMany(d => new[] { d.Start, d.Start + d.Count }))
                 .Concat(tables.SelectMany(t => new[] { t.Start, t.Start + t.Count }))
                 .Concat(descriptors.SelectMany(d => new[] { d.Lba, d.Lba + 1 })).Distinct().Order().ToArray();
+            if (externalFiles)
+            {
+                int end = boundaries[^1];
+                if (descriptors[^1].Data[0] != 255 || end + 10 >= sectors) return [];
+                byte[] map = Legacy();
+                map[descriptors[^1].Lba] = 0x89;
+                foreach (var d in directories.Values)
+                    if (d.Count > 0) map[d.Start + d.Count - 1] = 0x89;
+                return [new("CD-Bridge external files", map, BridgeTail: sectors - end - 10)];
+            }
+
+            XaDirectory[]? markerDirectories = null;
+            byte[]? trailer = null;
+            if (targeted && sectors - volumeSectors is 150 or 152 && boundaries[^1] <= volumeSectors &&
+                application.Contains("EASY CD CREATOR 4", StringComparison.OrdinalIgnoreCase))
+            {
+                trailer = await Payload(volumeSectors, (sectors - volumeSectors) * CookedSectorSize);
+                if (trailer.AsSpan(0, 150 * CookedSectorSize).IndexOfAnyExcept((byte)0) < 0)
+                    markerDirectories = directories.Values.ToArray();
+            }
             return Profiles().Select(p => p with { ExtentBoundaries = boundaries });
 
             IEnumerable<XaSubmodeProfile> Profiles()
@@ -117,6 +141,14 @@ public sealed partial class Iso2BinService
                 foreach (bool roxio in application.Contains("CREATOR 5", StringComparison.OrdinalIgnoreCase) ? new[] { true, false } : new[] { false, true })
                 {
                     byte[] map = roxio ? Roxio() : Legacy();
+                    if (!roxio && markerDirectories is not null)
+                    {
+                        var markers = (byte[])map.Clone();
+                        for (int i = volumeSectors + 150; i < sectors; i++)
+                            if (trailer!.AsSpan((i - volumeSectors) * CookedSectorSize, CookedSectorSize).IndexOfAnyExcept((byte)0) >= 0)
+                                markers[i] = 8;
+                        yield return new("Easy CD Creator 4 directory markers", markers, MarkerDirectories: markerDirectories);
+                    }
                     if (Unique(map)) { originalMaps++; yield return new(roxio ? "Easy CD Creator 5 (primary-sized Joliet markers)" : "Easy CD Creator 4 (file/directory end markers)", map, volumeSectors, fileEnds, recordEnds); }
                 }
                 // Preserve the original first three extended maps: the bounded
@@ -524,6 +556,14 @@ public sealed partial class Iso2BinService
                             continue;
                         }
                         int lba = checked((int)physical);
+                        // Later tracks can supply entire files, never part of a file or filesystem metadata.
+                        if (bridge && !isDirectory && size > 0 && lba >= sectors &&
+                            (long)lba + SectorCount(size) <= volumeSectors)
+                        {
+                            externalFiles = true;
+                            offset += length;
+                            continue;
+                        }
                         CheckRange(lba, SectorCount(size));
                         if (isDirectory)
                             directory.Children.Add(await ReadDirectory(lba, size, primary, depth + 1));

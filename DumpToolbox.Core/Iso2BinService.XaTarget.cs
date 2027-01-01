@@ -44,10 +44,12 @@ public sealed partial class Iso2BinService
                     [0x08, 0x00, 0x09, 0x89, 0x88, 0x01, 0x80, 0x81],
                     [0x20, 0x28, 0x60, 0x68, 0xa0, 0xa8, 0xe0, 0xe8])) return;
 
-            foreach (var profile in await ReadXaFilesystemProfilesAsync(partial, (int)sectors, activity, ct))
+            foreach (var profile in await ReadXaFilesystemProfilesAsync(partial, (int)sectors, activity, ct, targeted: true))
             {
                 activity?.Report($"Trying sector-specific XA profile: {profile.Name}.");
-                byte[] modes = profile.Submodes.Distinct().ToArray();
+                uint[]? markerDeltas = profile.MarkerDirectories is null ? null : new uint[profile.Submodes.Length];
+                byte[] modes = markerDeltas is null ? profile.Submodes.Distinct().ToArray() :
+                    profile.Submodes.Append((byte)8).Append((byte)0x89).Distinct().ToArray();
                 uint[] weights = new uint[256];
                 foreach (byte mode in modes)
                     weights[mode] = Difference(generic, BuildXaCandidateSector(0, new byte[CookedSectorSize], mode, (mode & 0x20) != 0, true));
@@ -58,11 +60,31 @@ public sealed partial class Iso2BinService
                     if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                     uint contribution = weights[profile.Submodes[i]];
                     profileDelta ^= contribution;
+                    if (markerDeltas is not null) markerDeltas[i] = weights[8] ^ weights[0x89];
                     int length = profile.Submodes.Length - i;
                     if (length <= blankTail) tailPrefix[length] = tailPrefix[length - 1] ^ contribution;
                     foreach (byte mode in modes) weights[mode] = Shift(weights[mode]);
                 }
                 uint profileCrc = baseline.Crc ^ profileDelta;
+                if (profile.MarkerDirectories is not null)
+                {
+                    foreach (var variant in DirectoryMarkerCandidates(profile, profileCrc, markerDeltas!, target.Crc32, ct))
+                        if (await TryCandidate(0, 0, 0x20, true, target.Crc32, variant)) return;
+                    continue;
+                }
+                if (profile.BridgeTail > 0)
+                {
+                    int tail = profile.BridgeTail;
+                    if (blankTail < tail + 10) continue;
+                    foreach (bool edc in new[] { true, false })
+                    {
+                        uint step = Difference(generic, BuildXaCandidateSector(0, new byte[CookedSectorSize], 0x20, true, edc));
+                        uint delta = 0;
+                        for (int i = 0; i < tail; i++) delta = Shift(delta) ^ step;
+                        if (await TryCandidate(0, tail, 0x20, edc, profileCrc ^ tailPrefix[tail] ^ delta, profile)) return;
+                    }
+                    continue;
+                }
                 if (await TryCandidate(0, 0, 0x20, true, profileCrc, profile)) return;
                 for (int sm = 0; sm < 256; sm++)
                 {

@@ -37,7 +37,8 @@
           <StackPanel Grid.Row="1" Spacing="5">
             <WrapPanel Orientation="Horizontal">
               <CheckBox x:Name="FindCrcsEdgeRepairCheckBox" Content="Attempt to fix under-dumped Audio edges" ToolTip.Tip="Recover missing silence and test zero-filled prefixes/suffixes on the first/last audio track. Zero replacement keeps the track length and requires every supplied hash to match." IsChecked="False" IsEnabled="True" VerticalAlignment="Center" Margin="0,0,18,0"/>
-              <CheckBox x:Name="FindCrcsPregapScrambleCheckBox" Content="Scramble Track 2 pregap data sectors if present" IsChecked="False" IsEnabled="False" VerticalAlignment="Center" Margin="0,0,18,0"/>
+              <CheckBox x:Name="FindCrcsPregapScrambleCheckBox" Content="Recover Track 2 pregap sectors" IsChecked="False" IsEnabled="False" VerticalAlignment="Center" Margin="0,0,18,0"/>
+              <TextBox x:Name="FindCrcsMode0LayoutBox" IsVisible="{Binding IsChecked, ElementName=FindCrcsPregapScrambleCheckBox}" Width="210" Margin="0,0,18,0" Watermark="Mode 0 layout (auto)" ToolTip.Tip="Optional, one token per sector. Z = zero address, M = MSF, SZ or SM = scrambled, - = keep. Separate with spaces."/>
               <CheckBox x:Name="FindCrcsSavePartialCheckBox" Content="Save partial files for manual inspection" IsChecked="False" IsEnabled="True" VerticalAlignment="Center"/>
             </WrapPanel>
           </StackPanel>

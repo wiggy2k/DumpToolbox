@@ -279,6 +279,146 @@ public sealed class Iso2BinXaFilesystemTests : IDisposable
         await ConvertAndAssert(cooked, Raw(padded, modes));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BridgeKeepsExternalFileRecordsAndUsesTenSectorSeparator(bool edc)
+    {
+        byte[] cooked = BridgeFixture(60);
+        byte[] modes = LegacyModes(cooked);
+        modes[18] = modes[21] = modes[27] = 0x89;
+        byte[] expected = Raw(cooked, modes);
+        for (int i = 43; i < modes.Length; i++)
+            SkeletonResurrectionService.BuildMode2Form2Sector(i, new byte[2324], 0, 0, 0x20, 0,
+                expected.AsSpan(i * 2352, 2352), generateEdc: edc);
+        await ConvertAndAssert(cooked, expected);
+    }
+
+    [Theory]
+    [InlineData(45, false)]
+    [InlineData(79, false)]
+    [InlineData(60, true)]
+    public async Task BridgeRejectsCrossingExtentsAndExternalDirectories(int start, bool folder)
+    {
+        byte[] cooked = BridgeFixture(start, folder);
+        byte[] modes = LegacyModes(cooked);
+        modes[18] = modes[21] = modes[27] = 0x89;
+        Array.Fill(modes, (byte)0x20, 43, 3);
+        string input = Path.Combine(directory, "bridge.iso"), output = Path.Combine(directory, "bridge.bin");
+        await File.WriteAllBytesAsync(input, cooked);
+        await new Iso2BinService().ConvertAsync(input, output, Iso2BinModeSelection.Auto, target: Target(Raw(cooked, modes)));
+        Assert.Equal(Standard(cooked), await File.ReadAllBytesAsync(output));
+    }
+
+    private static byte[] BridgeFixture(int start, bool folder = false)
+    {
+        byte[] cooked = Fixture(false);
+        Array.Resize(ref cooked, 46 * 2048);
+        "CD-RTOS CD-BRIDGE"u8.CopyTo(cooked.AsSpan(16 * 2048 + 8));
+        foreach (int vd in new[] { 16, 17 }) WriteBoth32(cooked, vd * 2048 + 80, 80);
+        int p = 20 * 2048;
+        while (cooked[p] != 0) p += cooked[p];
+        Record(start, 4096, folder, "NEXT.BIN;1"u8.ToArray()).CopyTo(cooked, p);
+        return cooked;
+    }
+
+    private static byte[] LegacyModes(byte[] cooked)
+    {
+        var modes = new byte[cooked.Length / 2048];
+        modes[16] = modes[17] = modes[18] = 9;
+        foreach (int i in new[] { 19, 22, 23, 24, 28, 29, 32 }) modes[i] = 0x89;
+        foreach (int i in new[] { 20, 21, 25, 26, 27, 30, 31 }) modes[i] = 8;
+        return modes;
+    }
+
+    [Theory]
+    [InlineData(150, false)]
+    [InlineData(152, true)]
+    public async Task DirectoryMarkersUseSizeGroupsAndOptionalTwoSectorCorrection(int trailer, bool first)
+    {
+        byte[] cooked = Fixture(false);
+        Array.Resize(ref cooked, (40 + trailer) * 2048);
+        // The supplementary directory spans two occupied sectors.
+        WriteBoth32(cooked, 24 * 2048 + 68 + 10, 4096);
+        WriteBoth32(cooked, 25 * 2048 + 10, 4096);
+        Record(30, 5000, false, "B;1"u8.ToArray()).CopyTo(cooked, 26 * 2048);
+        var modes = LegacyModes(cooked);
+        modes[21] = 0x89;
+        modes[27] = 0;
+        if (first) modes[25] = modes[26] = 0x89;
+        if (trailer == 152)
+        {
+            cooked[^1] = 0x55;
+            modes[^1] = 8;
+        }
+        await ConvertAndAssert(cooked, Raw(cooked, modes));
+    }
+
+    [Fact]
+    public async Task DirectoryMarkersCanCloseOnlyTheSmallerPaddedDirectory()
+    {
+        byte[] cooked = Fixture(false);
+        Array.Resize(ref cooked, 192 * 2048);
+        Record(30, 5000, false, "B;1"u8.ToArray()).CopyTo(cooked, 26 * 2048);
+        var modes = LegacyModes(cooked);
+        modes[21] = 0x89;
+        await ConvertAndAssert(cooked, Raw(cooked, modes));
+    }
+
+    [Theory]
+    [InlineData(302, false)]
+    [InlineData(452, true)]
+    [InlineData(452, false)]
+    public async Task CeQuadratUsesExtendedHeaderAndExactEnding(int extra, bool xa)
+    {
+        var (cooked, expected) = CeQuadratFixture(extra, xa);
+        string input = Path.Combine(directory, "volume.iso"), output = Path.Combine(directory, "volume.bin");
+        await File.WriteAllBytesAsync(input, cooked);
+        var result = await new Iso2BinService().ConvertAsync(input, output, Iso2BinModeSelection.Auto, target: Target(expected));
+        Assert.Equal(CdSectorMode.Mode2Form1, result.Mode);
+        Assert.Equal(expected, await File.ReadAllBytesAsync(output));
+        Assert.Equal(cooked, await File.ReadAllBytesAsync(input));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CeQuadratRequiresBlankExtensionAndAllTargetHashes(bool nonblank)
+    {
+        var (cooked, expected) = CeQuadratFixture(302, true);
+        var target = Target(expected);
+        if (nonblank) cooked[40 * 2048] = 1;
+        else target = target with { Sha1 = new string('0', 40) };
+        string path = Path.Combine(directory, "track.bin");
+        byte[] baseline = Standard(cooked);
+        await File.WriteAllBytesAsync(path, baseline);
+        Assert.False(await Iso2BinService.TryMatchCeQuadratAsync(path, cooked.Length / 2048,
+            CdSectorMode.Mode2Form1, target, null, default));
+        Assert.Equal(baseline, await File.ReadAllBytesAsync(path));
+        Assert.Single(Directory.GetFiles(directory));
+    }
+
+    private static (byte[] Cooked, byte[] Expected) CeQuadratFixture(int extra, bool xa)
+    {
+        byte[] cooked = Fixture(false);
+        Array.Resize(ref cooked, (40 + extra) * 2048);
+        "CeQuadrat 32bit ISO-9660 Formatter"u8.CopyTo(cooked.AsSpan(16 * 2048 + 446));
+        if (!xa)
+            foreach (int vd in new[] { 16, 17 }) Array.Clear(cooked, vd * 2048 + 1024, 8);
+        byte[] expected = new byte[(40 + extra) * 2352];
+        for (int i = 0; i < 40 + extra; i++)
+        {
+            var frame = expected.AsSpan(i * 2352, 2352);
+            if (i < 340)
+                SkeletonResurrectionService.BuildMode2Form1Sector(i, cooked.AsSpan(i * 2048, 2048), 0, 2, 3, 3, frame);
+            else if (extra == 452)
+                SkeletonResurrectionService.BuildMode2Form2Sector(i, new byte[2324], 0, 0, 0x20, 0, frame, generateEdc: true);
+            else
+                SkeletonResurrectionService.BuildMode2Form1Sector(i, new byte[2048], 0, 0, 0, 0, frame);
+        }
+        return (cooked, expected);
+    }
+
     private async Task ConvertAndAssert(byte[] cooked, byte[] expected)
     {
         string input = Path.Combine(directory, "variation.iso"), output = Path.Combine(directory, "variation.bin");

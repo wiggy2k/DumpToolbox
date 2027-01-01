@@ -25,7 +25,7 @@ public sealed record PregapScrambleOutcome(
 /// rolling search across a window large enough for the Track 02 target to begin
 /// anywhere within that pregap. We never blindly scramble AUDIO sectors.
 /// </summary>
-public sealed class CdPregapScrambleService
+public sealed partial class CdPregapScrambleService
 {
     private const int SectorSize = 2352;
     private const int IoBufferSize = 4 * 1024 * 1024;
@@ -48,7 +48,8 @@ public sealed class CdPregapScrambleService
         long? cueSuggestedOffset,
         long? symmetricAudioEdgeShiftBytes,
         IProgress<string>? activity = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? mode0Layout = null)
     {
         var messages = new List<string>();
 
@@ -76,6 +77,24 @@ public sealed class CdPregapScrambleService
         long fileLength = new FileInfo(sourceFile).Length;
         long pregapBytes = checked((long)pregapSectors * SectorSize);
         long adjustmentAllowanceBytes = Math.Abs(symmetricAudioEdgeShiftBytes ?? 0);
+        // Audio offsets can differ from the data track's offset. Count backwards
+        // from the next audio match so the entire payload stays aligned.
+        if ((track2Target.NormalizedMd5 is not null || track2Target.NormalizedSha1 is not null) &&
+            track2TargetIndex + 1 < results.Count &&
+            results[track2TargetIndex + 1] is { Found: true, Offset: long audioEnd } &&
+            audioEnd >= track2Target.Size && audioEnd <= fileLength)
+        {
+            long start = audioEnd - track2Target.Size;
+            // A drive offset shifts the audio bytes, not the logical sector addresses.
+            long dataBytes = track2TargetIndex > 0 ? results[track2TargetIndex - 1].Target.Size : 0;
+            long firstLba = dataBytes > 0 && dataBytes % SectorSize == 0
+                ? dataBytes / SectorSize : ((cueSuggestedOffset ?? start) + SectorSize / 2) / SectorSize;
+            int count = (int)Math.Min(pregapSectors, track2Target.Size / SectorSize);
+            var restored = await TryRestoreMode0Async(sourceFile, track2Target, start, firstLba, count,
+                mode0Layout, activity, messages, cancellationToken).ConfigureAwait(false);
+            if (restored is not null) return restored;
+        }
+
         var plans = new List<SearchWindowPlan>();
 
         // Best anchor: Track 01 matched. The physical Track 02 pregap begins at

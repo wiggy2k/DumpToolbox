@@ -596,6 +596,7 @@ public partial class MainWindow
                 _findCrcsCueAnalysis = null;
                 FindCrcsEdgeRepairCheckBox.IsChecked = false;
                 FindCrcsPregapScrambleCheckBox.IsChecked = false;
+                FindCrcsMode0LayoutBox.Text = string.Empty;
                 FindCrcsSavePartialCheckBox.IsChecked = false;
                 UpdateFindCrcsCueControls();
                 break;

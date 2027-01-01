@@ -3,7 +3,7 @@
     <AssemblyName>DumpToolbox</AssemblyName>
     <RootNamespace>DumpToolbox</RootNamespace>
     <Product>DumpToolbox</Product>
-    <Version>0.9.011</Version>
+    <Version>0.9.012</Version>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
