@@ -39,7 +39,9 @@ Missing non-zero audio is never invented. Every automatic repair must reproduce 
 
 With a mixed-mode CUE, DumpToolbox can account for Track 02 pregaps that differ from the usual 150 frames. It can correct recognised empty raw data sectors, test a Track 03-anchored Track 02 boundary, and evaluate whole-sector pregap rebalancing. Geometry alone is never accepted as proof; the complete target hashes must verify.
 
-Enable **Recover Track 2 pregap sectors** with a mixed-mode CUE. When Track 03 matches, FindCRCs counts back by the target length to locate Track 02. It can restore Mode 0 sectors from silence or change the encoding of recognized Mode 0 sectors. It preserves other audio and data. The address uses the disc sector position, independent of the audio offset. Recovery requires CRC32 and at least one of MD5 or SHA-1. Every supplied hash must match.
+When **Attempt to fix under-dumped Audio edges** is enabled, importing a Redump disc ID or URL automatically selects **Recover Track 2 pregap sectors** for the same scan if the downloaded mixed-mode CUE has an audio Track 02 with a file-backed pregap. A synthetic PREGAP alone does not qualify. For a manually loaded CUE, select the option yourself.
+
+When Track 03 matches, FindCRCs counts back by the target length to locate Track 02. It can restore Mode 0 sectors from silence or change the encoding of recognized Mode 0 sectors. It preserves other audio and data. The address uses the disc sector position, independent of the audio offset. Recovery requires CRC32 and at least one of MD5 or SHA-1. Every supplied hash must match.
 
 Leave **Mode 0 layout** empty for automatic search. FindCRCs checks all four encodings independently for the first 12 eligible sectors, including the option to skip individual positions within the first 10. It also checks patterns repeating every one to four sectors and a single encoding change within the first 450 eligible sectors.
 

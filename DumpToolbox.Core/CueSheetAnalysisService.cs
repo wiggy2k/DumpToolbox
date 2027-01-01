@@ -29,6 +29,12 @@ public sealed record CueSheetAnalysis(
     int LastAudioTrackNumber,
     string Description)
 {
+    public bool SupportsTrack2PregapRecovery =>
+        IsMixedMode && FindTrack(2) is { IsAudio: true, FileBackedPregapFrames: > 0 };
+
+    public bool ShouldEnableTrack2PregapRecovery(bool selected, bool importedRedumpCue, bool audioEdgeRecovery) =>
+        SupportsTrack2PregapRecovery && (selected || (importedRedumpCue && audioEdgeRecovery));
+
     public CueTrackAnalysis? FindTrack(int number) => Tracks.FirstOrDefault(t => t.Number == number);
 }
 

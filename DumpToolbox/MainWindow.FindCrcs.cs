@@ -92,7 +92,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateFindCrcsCueControls()
+    private void UpdateFindCrcsCueControls(bool importedRedumpCue = false)
     {
         bool idle = _findCrcsCts is null;
         CueSheetAnalysis? cue = _findCrcsCueAnalysis;
@@ -115,12 +115,13 @@ public partial class MainWindow : Window
             FindCrcsSavePartialCheckBox.IsChecked = false;
         }
 
-        CueTrackAnalysis? track2 = cue.FindTrack(2);
-        bool canScrambleTrack2 = idle && cue.IsMixedMode &&
-                                 track2 is { IsAudio: true, FileBackedPregapFrames: > 0 };
-        FindCrcsPregapScrambleCheckBox.IsEnabled = canScrambleTrack2;
-        if (!canScrambleTrack2)
-            FindCrcsPregapScrambleCheckBox.IsChecked = false;
+        FindCrcsPregapScrambleCheckBox.IsEnabled = idle && cue.SupportsTrack2PregapRecovery;
+        bool selected = FindCrcsPregapScrambleCheckBox.IsChecked == true;
+        bool enable = cue.ShouldEnableTrack2PregapRecovery(selected, importedRedumpCue,
+            FindCrcsEdgeRepairCheckBox.IsChecked == true);
+        if (enable && !selected)
+            FindCrcsMode0LayoutBox.Text = string.Empty;
+        FindCrcsPregapScrambleCheckBox.IsChecked = enable;
     }
 
     private async void StartButton_Click(object? sender, RoutedEventArgs e)
@@ -133,6 +134,7 @@ public partial class MainWindow : Window
             string filePath = FilePathBox.Text?.Trim() ?? string.Empty;
 
             RedumpDiscImportResult? redumpImport = null;
+            CueSheetAnalysis? cue = null;
             string targetInput = TargetsBox.Text ?? string.Empty;
             if (RedumpDiscImportService.TryParseDiscId(targetInput, out int redumpDiscId))
             {
@@ -144,8 +146,9 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(redumpImport.CuePath))
                 {
                     FindCrcsCueBox.Text = redumpImport.CuePath;
-                    _findCrcsCueAnalysis = await _cueSheetAnalysisService.AnalyzeAsync(redumpImport.CuePath);
-                    UpdateFindCrcsCueControls();
+                    cue = await _cueSheetAnalysisService.AnalyzeAsync(redumpImport.CuePath);
+                    _findCrcsCueAnalysis = cue;
+                    UpdateFindCrcsCueControls(importedRedumpCue: true);
                 }
             }
 
@@ -157,8 +160,7 @@ public partial class MainWindow : Window
             bool savePartialFilesRequested = FindCrcsSavePartialCheckBox.IsChecked == true;
 
             string cuePath = FindCrcsCueBox.Text?.Trim() ?? string.Empty;
-            CueSheetAnalysis? cue = null;
-            if (cuePath.Length > 0)
+            if (cue is null && cuePath.Length > 0)
             {
                 cue = await _cueSheetAnalysisService.AnalyzeAsync(cuePath);
                 _findCrcsCueAnalysis = cue;
