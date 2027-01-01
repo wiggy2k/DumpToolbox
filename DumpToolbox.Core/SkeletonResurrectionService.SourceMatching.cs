@@ -82,12 +82,13 @@ public sealed partial class SkeletonResurrectionService
             // The canonical all-zero SYSTEM_AREA is satisfied by regenerating raw
             // sector protection data; it does not require an external source file.
             if (entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                (string.Equals(entry.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) ||
+                (entry.IsZeroSystemArea ||
                  CanGenerateSystemArea(inspection)))
                 continue;
 
             AddRedumperFileHashes(expected, entry);
-            if (!string.IsNullOrWhiteSpace(entry.XaSha1) && !entry.XaSha1.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase))
+            if (entry.SpecialKind != SkeletonSpecialKind.SystemArea &&
+                !string.IsNullOrWhiteSpace(entry.XaSha1) && !entry.XaSha1.Equals(EmptySha1, StringComparison.OrdinalIgnoreCase))
                 AddExpected(expected, entry.XaSha1, entry, true);
         }
 
@@ -111,7 +112,7 @@ public sealed partial class SkeletonResurrectionService
             .Where(e => e.CanRestore &&
                         !e.IsEmpty &&
                         !(e.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                          (string.Equals(e.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) ||
+                          (e.IsZeroSystemArea ||
                            CanGenerateSystemArea(inspection))) &&
                         !string.IsNullOrWhiteSpace(e.Sha1) &&
                         e.DataLength > 0)
@@ -267,7 +268,8 @@ public sealed partial class SkeletonResurrectionService
                         if (!xa && matchedEntry.DataLength != file.Length)
                             continue;
 
-                        var candidate = new SkeletonSourceMatch(matchedEntry, file.FullName, sha1, xa);
+                        var candidate = new SkeletonSourceMatch(matchedEntry, file.FullName, sha1,
+                            xa || (entry.SystemAreaMask != 0 && entry.ContainsMode2Form2));
                         SkeletonSourceMatch selected = matches.AddOrUpdate(
                             entry.Path,
                             candidate,
@@ -284,7 +286,7 @@ public sealed partial class SkeletonResurrectionService
 
                                 // Preserve the existing preference for a normal SHA-1 match
                                 // over an XA alternate when both identify the same logical entry.
-                                return existing.IsXa && !xa ? candidate : existing;
+                                return existing.IsXa && !candidate.IsXa ? candidate : existing;
                             });
 
                         // Only announce the candidate if it actually became the selected
@@ -302,7 +304,7 @@ public sealed partial class SkeletonResurrectionService
                                     file.FullName,
                                     entry.Path,
                                     file.FullName,
-                                    xa,
+                                    candidate.IsXa,
                                     hashedBytesNow,
                                     hashedFilesNow,
                                     skippedFilesNow,
@@ -520,10 +522,29 @@ public sealed partial class SkeletonResurrectionService
                     BytesHashed: processedBytes, FilesHashed: processed));
             }
 
+            SystemAreaLayout? sourceArea = specialEntries.Any(e => e.SystemAreaMask != 0)
+                ? await ReadSystemAreaAsync(reader, cancellationToken).ConfigureAwait(false)
+                : null;
             foreach (SkeletonContentEntry entry in specialEntries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string displayPath = $"{imagePath}::{entry.Path}";
+                if (entry.SystemAreaMask != 0)
+                {
+                    byte[]? payload = entry.ContainsMode2Form2 ? sourceArea?.Xa : sourceArea?.Normal;
+                    bool matched = payload?.LongLength == entry.DataLength &&
+                        Convert.ToHexString(SHA1.HashData(payload)).Equals(entry.Sha1, StringComparison.OrdinalIgnoreCase);
+                    if (matched)
+                        matches[entry.Path] = new SkeletonSourceMatch(entry, imagePath, entry.Sha1!,
+                            entry.ContainsMode2Form2, "Raw image system-area payload SHA1", entry.Path,
+                            SourceLength: entry.DataLength, GeneratedPayload: payload);
+                    processedBytes += entry.DataLength;
+                    processed++;
+                    progress?.Report(new SkeletonSourceScanProgress(processed, totalItems, processedBytes, totalBytes,
+                        entry.Path, matched ? entry.Path : null, matched ? displayPath : null, entry.ContainsMode2Form2));
+                    continue;
+                }
+
                 string? sha1 = null;
                 long zeroPaddingBytes = 0;
                 try
@@ -583,7 +604,7 @@ public sealed partial class SkeletonResurrectionService
                         displayPath,
                         false));
                 }
-                else if (entry.SpecialKind == SkeletonSpecialKind.SystemArea)
+                else if (sha1 is not null && entry.SpecialKind == SkeletonSpecialKind.SystemArea)
                 {
                     (byte[] Payload, string Description)? toastVariant =
                         await TryCreateToast25SystemAreaMarkerVariantAsync(

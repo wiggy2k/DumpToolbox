@@ -58,6 +58,13 @@ public sealed record SkeletonContentEntry(
     // Redumper can list associated and normal records under the same path
     // without identifying which hash belongs to each physical record.
     public IReadOnlyList<string>? RedumperSha1Candidates { get; init; }
+    // Each bit marks one of the 16 physical system-area sectors in this hash stream.
+    internal ushort SystemAreaMask { get; init; }
+    internal bool VerifiedZeroPayload { get; init; }
+    public bool IsZeroSystemArea => SpecialKind == SkeletonSpecialKind.SystemArea &&
+        (SystemAreaMask != 0 ? VerifiedZeroPayload :
+            string.Equals(Sha1, SkeletonResurrectionService.ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase));
+
     public bool IsSpecial => SpecialKind != SkeletonSpecialKind.None;
     public bool IsEmpty =>
         string.Equals(Sha1, SkeletonResurrectionService.EmptySha1, StringComparison.OrdinalIgnoreCase) ||

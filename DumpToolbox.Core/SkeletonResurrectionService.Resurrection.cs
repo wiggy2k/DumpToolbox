@@ -1303,8 +1303,7 @@ public sealed partial class SkeletonResurrectionService
             if (!entry.CanRestore || entry.IsEmpty)
                 continue;
 
-            if (entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                string.Equals(entry.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) &&
+            if (entry.IsZeroSystemArea &&
                 !matches.ContainsKey(entry.Path))
             {
                 continue;
@@ -1674,9 +1673,31 @@ public sealed partial class SkeletonResurrectionService
             if (!entry.CanRestore || entry.IsEmpty)
                 continue;
 
-            bool zeroSystemArea = entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                                  string.Equals(entry.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) &&
-                                  !matches.ContainsKey(entry.Path);
+            if (entry.SystemAreaMask != 0)
+            {
+                if (!matches.TryGetValue(entry.Path, out var source) && !entry.IsZeroSystemArea)
+                    continue;
+
+                // Snapshot and recheck the small stream before writing any sector.
+                byte[] payload = new byte[entry.DataLength];
+                if (!entry.IsZeroSystemArea)
+                {
+                    using var stream = OpenMatchSourceStream(source!);
+                    stream.ReadExactly(payload);
+                    if (stream.ReadByte() != -1)
+                        throw new InvalidOperationException($"{entry.Path} source length changed.");
+                }
+                if (!Convert.ToHexString(SHA1.HashData(payload)).Equals(entry.Sha1, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"{entry.Path} source failed manifest SHA-1 verification.");
+
+                var verified = new SkeletonSourceMatch(entry, source?.SourcePath ?? entry.Path,
+                    entry.Sha1!, entry.ContainsMode2Form2, GeneratedPayload: payload);
+                plans.Add(new RawSequentialPlan(entry, verified, 0, SystemAreaSectors, 0, payload.Length,
+                    regenerateOnly: false, usePhysicalPayloadMap: false, completesEntry: true));
+                continue;
+            }
+
+            bool zeroSystemArea = entry.IsZeroSystemArea && !matches.ContainsKey(entry.Path);
 
             SkeletonSourceMatch? match = null;
             if (!zeroSystemArea && !matches.TryGetValue(entry.Path, out match))
@@ -2028,8 +2049,7 @@ public sealed partial class SkeletonResurrectionService
             }
 
             if (!rawSystemAreaNeedsRebuild &&
-                entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                string.Equals(entry.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) &&
+                entry.IsZeroSystemArea &&
                 !matches.ContainsKey(entry.Path))
             {
                 activity?.Report("SYSTEM_AREA hash is the standard all-zero cooked system area; no payload data needs to be supplied.");
@@ -2126,6 +2146,15 @@ public sealed partial class SkeletonResurrectionService
 
         if (plan.RegenerateOnly)
             return kind;
+
+        if (plan.Entry.SystemAreaMask != 0)
+        {
+            int index = checked((int)(lba - plan.Entry.ExtentLba));
+            if ((plan.Entry.SystemAreaMask & (1 << index)) == 0)
+                return RawSectorPayloadKind.Unsupported;
+            if (sector[15] is not (1 or 2) || plan.Entry.ContainsMode2Form2 != (kind == RawSectorPayloadKind.Mode2Form2))
+                throw new InvalidOperationException($"SYSTEM_AREA sector form changed at LBA {lba:N0}.");
+        }
 
         if (plan.UsePhysicalPayloadMap)
         {
@@ -2352,7 +2381,7 @@ public sealed partial class SkeletonResurrectionService
             if (!entry.CanRestore || entry.IsEmpty)
                 continue;
             if (entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                (string.Equals(entry.Sha1, ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) ||
+                (entry.IsZeroSystemArea ||
                  CanGenerateSystemArea(inspection)))
                 continue;
             if (!entry.RequiresSource && string.IsNullOrWhiteSpace(entry.Sha1) && string.IsNullOrWhiteSpace(entry.XaSha1))

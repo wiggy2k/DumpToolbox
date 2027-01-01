@@ -69,10 +69,7 @@ public static class SkeletoolFixReportService
         if (SkeletonResurrectionService.CanRecoverKnownGap(inspection, entry))
             return true;
         return entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-               (string.Equals(
-                    entry.Sha1,
-                    SkeletonResurrectionService.ZeroSystemAreaSha1,
-                    StringComparison.OrdinalIgnoreCase) ||
+               (entry.IsZeroSystemArea ||
                 SkeletonResurrectionService.CanGenerateSystemArea(inspection));
     }
 

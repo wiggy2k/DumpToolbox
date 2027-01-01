@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.9.011 — 2027-01-01
+
+### SkeleTool
+
+- Fixed a loading error when a Redumper skeleton contains Mode 2 Form 2 sectors in the first 16 sectors. SkeleTool now handles any ordering of Form 1 and Form 2 sectors, including entirely Form 2 system areas.
+- Match and verify `SYSTEM_AREA` and `SYSTEM_AREA.XA` independently. Supply non-zero XA payloads from a raw image or a separate file. SkeleTool can regenerate a zero-filled stream when its length and SHA-1 match the manifest.
+- Restoration preserves the original sector order and XA subheaders, rebuilds error-detection and correction fields, and checks for changes to matched payloads and sector forms before accepting the output.
+
 ## 0.9.010 — 2026-12-31
 
 ### Disc conversion

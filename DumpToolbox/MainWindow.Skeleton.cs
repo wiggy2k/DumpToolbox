@@ -574,7 +574,7 @@ public partial class MainWindow : Window
         bool systemAreaIsGenerated = SkeletonResurrectionService.CanGenerateSystemArea(inspection);
         return inspection.Entries.Count(e => e.CanRestore && !e.IsEmpty &&
             !(e.SpecialKind == SkeletonSpecialKind.SystemArea &&
-              (string.Equals(e.Sha1, SkeletonResurrectionService.ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) ||
+              (e.IsZeroSystemArea ||
                systemAreaIsGenerated)) &&
             !SkeletonResurrectionService.CanRecoverKnownGap(inspection, e) &&
             (!string.IsNullOrWhiteSpace(e.Sha1) || !string.IsNullOrWhiteSpace(e.XaSha1)));
@@ -894,7 +894,7 @@ public partial class MainWindow : Window
         if (SkeletonResurrectionService.CanRecoverKnownGap(inspection, entry))
             return true;
         return entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-               (string.Equals(entry.Sha1, SkeletonResurrectionService.ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) ||
+               (entry.IsZeroSystemArea ||
                 SkeletonResurrectionService.CanGenerateSystemArea(inspection));
     }
 
@@ -930,8 +930,7 @@ public partial class MainWindow : Window
         {
             node.Status = "✓ EMPTY";
         }
-        else if (entry.SpecialKind == SkeletonSpecialKind.SystemArea &&
-                 string.Equals(entry.Sha1, SkeletonResurrectionService.ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase))
+        else if (entry.IsZeroSystemArea)
         {
             node.Status = "✓ ZERO";
         }

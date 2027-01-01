@@ -132,6 +132,16 @@ public sealed partial class SkeletonResurrectionService
                 continue;
             }
 
+            if (manifestPath.Equals("SYSTEM_AREA", StringComparison.OrdinalIgnoreCase) ||
+                manifestPath.Equals("SYSTEM_AREA.XA", StringComparison.OrdinalIgnoreCase))
+            {
+                string key = manifestPath.ToUpperInvariant();
+                byPath[key] = new EntryBuilder(key, (uint)reader.BaseLba,
+                    SystemAreaSectors * CookedSectorSize, SkeletonSpecialKind.SystemArea, true)
+                    { Sha1 = item.Sha1, ManifestPath = item.Path };
+                continue;
+            }
+
             if (manifestPath.EndsWith(".XA", StringComparison.OrdinalIgnoreCase))
             {
                 string basePath = manifestPath[..^3];
@@ -141,21 +151,6 @@ public sealed partial class SkeletonResurrectionService
                     xaTarget.XaManifestPath = item.Path;
                     continue;
                 }
-            }
-
-            if (manifestPath.Equals("SYSTEM_AREA", StringComparison.OrdinalIgnoreCase))
-            {
-                byPath["SYSTEM_AREA"] = new EntryBuilder(
-                    "SYSTEM_AREA",
-                    (uint)reader.BaseLba,
-                    SystemAreaSectors * CookedSectorSize,
-                    SkeletonSpecialKind.SystemArea,
-                    true)
-                {
-                    Sha1 = item.Sha1,
-                    ManifestPath = item.Path
-                };
-                continue;
             }
 
             if (TryParseGapLba(manifestPath, out uint relativeGapLba))
@@ -219,6 +214,10 @@ public sealed partial class SkeletonResurrectionService
             unmapped.Add(unknown);
         }
 
+        SystemAreaLayout? layout = null;
+        if (byPath.ContainsKey("SYSTEM_AREA.XA") || byPath.ContainsKey("SYSTEM_AREA"))
+            layout = await ReadSystemAreaAsync(reader, cancellationToken).ConfigureAwait(false);
+
         string[] emptyFilesWithInferredSha1 = byPath.Values
             .Where(entry =>
                 entry.SpecialKind == SkeletonSpecialKind.None &&
@@ -236,7 +235,7 @@ public sealed partial class SkeletonResurrectionService
 
         var entries = byPath.Values
             .Concat(unmapped)
-            .Select(b => b.ToEntry())
+            .Select(b => MapSystemArea(b.ToEntry(), layout))
             .Select(entry => BoundRedumperFileToImage(entry, reader.BaseLba, reader.SectorCount))
             .OrderBy(e => e.SpecialKind == SkeletonSpecialKind.None ? 0 : 1)
             .ThenBy(e => e.Path, StringComparer.OrdinalIgnoreCase)
@@ -319,9 +318,7 @@ public sealed partial class SkeletonResurrectionService
         }
 
         SkeletonContentEntry? systemArea = entries.FirstOrDefault(entry => entry.SpecialKind == SkeletonSpecialKind.SystemArea);
-        if (systemArea?.Sha1 is { Length: 40 } expectedSystemAreaSha1 &&
-            !expectedSystemAreaSha1.Equals(ZeroSystemAreaSha1, StringComparison.OrdinalIgnoreCase) &&
-            await IsLogicalSystemAreaZeroAsync(reader, cancellationToken).ConfigureAwait(false))
+        if (layout is { XaMask: 0, Blank: true } && systemArea is { Path: "SYSTEM_AREA", IsZeroSystemArea: false, Sha1: { } expectedSystemAreaSha1 })
         {
             if (isoTree.NeroProject is { } neroProject)
             {
@@ -403,18 +400,66 @@ public sealed partial class SkeletonResurrectionService
         }
     }
 
-    private static async Task<bool> IsLogicalSystemAreaZeroAsync(
-        SkeletonImageReader image,
-        CancellationToken cancellationToken)
+    // Redumper concatenates each form in physical order, with separate SHA-1s.
+    private sealed record SystemAreaLayout(ushort XaMask, byte[] Normal, byte[] Xa)
     {
+        public bool Blank => !Normal.AsSpan().ContainsAnyExcept((byte)0);
+    }
+
+    private static async Task<SystemAreaLayout?> ReadSystemAreaAsync(
+        SkeletonImageReader image, CancellationToken cancellationToken)
+    {
+        using var normal = new MemoryStream();
+        using var xa = new MemoryStream();
+        ushort mask = 0;
         for (int sector = 0; sector < SystemAreaSectors; sector++)
         {
-            byte[] payload = await image.ReadForm1SectorAsync(image.BaseLba + sector, cancellationToken);
-            if (payload.Any(value => value != 0))
-                return false;
-        }
+            long lba = image.BaseLba + sector;
+            if (image.Kind == SkeletonImageKind.Cooked2048)
+            {
+                normal.Write(await image.ReadForm1SectorAsync(lba, cancellationToken).ConfigureAwait(false));
+                continue;
+            }
 
-        return true;
+            byte[] raw = await image.ReadRawSectorAsync(lba, cancellationToken).ConfigureAwait(false);
+            if (!raw.AsSpan(0, SyncPattern.Length).SequenceEqual(SyncPattern) || raw[15] is not (1 or 2))
+                return null;
+            if (GetRawPayloadKind(raw) == RawSectorPayloadKind.Mode2Form2)
+            {
+                mask |= (ushort)(1 << sector);
+                xa.Write(raw, 24, 2324);
+            }
+            else
+                normal.Write(raw, raw[15] == 1 ? 16 : 24, CookedSectorSize);
+        }
+        return new SystemAreaLayout(mask, normal.ToArray(), xa.ToArray());
+    }
+
+    private static SkeletonContentEntry MapSystemArea(SkeletonContentEntry entry, SystemAreaLayout? layout)
+    {
+        if (entry.SpecialKind != SkeletonSpecialKind.SystemArea) return entry;
+        bool xa = entry.Path == "SYSTEM_AREA.XA";
+        if (layout is null)
+        {
+            if (xa && !entry.IsEmpty)
+                throw new InvalidOperationException("Cannot identify the sector forms for SYSTEM_AREA.XA.");
+            return entry;
+        }
+        if (!xa && layout.XaMask == 0) return entry;
+
+        int length = xa ? layout.Xa.Length : layout.Normal.Length;
+        ushort mask = xa ? layout.XaMask : (ushort)~layout.XaMask;
+        if ((length == 0) != entry.IsEmpty)
+            throw new InvalidOperationException($"{entry.Path} hash conflicts with the system-area sector forms.");
+        return entry with
+        {
+            DataLength = length,
+            ContainsMode2Form2 = xa,
+            PhysicalSectorCount = System.Numerics.BitOperations.PopCount(mask),
+            SystemAreaMask = mask,
+            VerifiedZeroPayload = length > 0 && string.Equals(entry.Sha1,
+                Convert.ToHexString(SHA1.HashData(new byte[length])), StringComparison.OrdinalIgnoreCase)
+        };
     }
 
     private static string ResolveManifestPath(string path, IReadOnlySet<string> isoPaths)

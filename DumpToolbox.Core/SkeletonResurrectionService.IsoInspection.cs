@@ -412,7 +412,9 @@ public sealed partial class SkeletonResurrectionService
     private static string NormalizeManifestPath(string path)
     {
         path = path.Replace('\\', '/').Trim();
-        if (path.Equals("SYSTEM_AREA", StringComparison.OrdinalIgnoreCase) || path.StartsWith("GAP_", StringComparison.OrdinalIgnoreCase))
+        if (path.Equals("SYSTEM_AREA", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("SYSTEM_AREA.XA", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("GAP_", StringComparison.OrdinalIgnoreCase))
             return path;
         return NormalizeIsoPath(path);
     }

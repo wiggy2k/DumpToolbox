@@ -7,6 +7,113 @@ namespace DumpToolbox.Core.Tests;
 public sealed class SkeletonSourceImageSpecialMatchingTests
 {
     [Theory]
+    [InlineData(0xF000, true, true)]
+    [InlineData(0xC000, false, true)]
+    [InlineData(0xAAAA, true, false)]
+    [InlineData(0x5555, false, false)]
+    [InlineData(0x000F, true, false)]
+    [InlineData(0x8001, false, false)]
+    [InlineData(0xFFFF, true, false)]
+    [InlineData(0xFFFF, false, false)]
+    [InlineData(0xFFFF, false, true)]
+    [InlineData(0x0000, true, false)]
+    [InlineData(0x1111, false, false, "wrong xa")]
+    [InlineData(0x1111, true, false, "wrong normal")]
+    [InlineData(0xF000, true, true, "wrong xa")]
+    [InlineData(0x2222, false, false, "changed")]
+    [InlineData(0xAAAA, true, false, "zero normal")]
+    [InlineData(0xA081, false, false, "missing xa")]
+    [InlineData(0x00FF, false, false, "changed form")]
+    public async Task SystemAreaStreamsFollowSectorFormsAndIndependentHashes(
+        int xaMask, bool imageSource, bool zeroXa, string? fault = null)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string sources = Directory.CreateDirectory(Path.Combine(root, "sources")).FullName;
+            string donor = Path.Combine(sources, "source.bin");
+            string skeleton = Path.Combine(root, "disc.skeleton");
+            string hash = Path.Combine(root, "disc.hash");
+            string output = Path.Combine(root, "output.bin");
+            byte[] expected = ToRawMode1(BuildMinimalIso(24, 20));
+            using var normal = new MemoryStream();
+            using var xa = new MemoryStream();
+            for (int i = 0; i < 16; i++)
+            {
+                bool form2 = (xaMask & (1 << i)) != 0;
+                byte[] payload = new byte[form2 ? 2324 : 2048];
+                if (!(form2 ? zeroXa : fault == "zero normal"))
+                    new Random(1234 + i).NextBytes(payload);
+                (form2 ? xa : normal).Write(payload);
+                if (form2)
+                    SkeletonResurrectionService.BuildMode2Form2Sector(i, payload, 1, 2, 32, 0, expected.AsSpan(i * 2352, 2352));
+                else if (i % 3 == 0)
+                    SkeletonResurrectionService.BuildMode1Sector(i, payload, expected.AsSpan(i * 2352, 2352));
+                else
+                    SkeletonResurrectionService.BuildMode2Form1Sector(i, payload, 0, 0, 8, 0, expected.AsSpan(i * 2352, 2352));
+            }
+            byte[] erased = expected.ToArray();
+            for (int i = 0; i < 16; i++)
+            {
+                int offset = erased[i * 2352 + 15] == 1 ? 16 : 24;
+                erased.AsSpan(i * 2352 + offset, 2352 - offset).Clear();
+            }
+            File.WriteAllBytes(skeleton, erased);
+            string normalHash = fault == "wrong normal" ? new string('1', 40) : Sha1(normal.ToArray());
+            string xaHash = fault == "wrong xa" ? new string('1', 40) : Sha1(xa.ToArray());
+            File.WriteAllText(hash, (xa.Length > 0 ? $"{xaHash} SYSTEM_AREA.XA\n" : "") +
+                (normal.Length > 0 || imageSource ? $"{normalHash} SYSTEM_AREA\n" : ""));
+
+            var service = new SkeletonResurrectionService();
+            var inspection = await service.InspectAsync(skeleton, hash);
+            Assert.Equal(0, inspection.UnmappedHashEntryCount);
+            if (normal.Length > 0)
+                Assert.Equal(normal.Length, inspection.Entries.Single(e => e.Path == "SYSTEM_AREA").DataLength);
+            if (xa.Length > 0)
+                Assert.Equal(xa.Length, inspection.Entries.Single(e => e.Path == "SYSTEM_AREA.XA").DataLength);
+
+            string xaPath = Path.Combine(sources, "independent.bin");
+            if (imageSource) File.WriteAllBytes(donor, expected);
+            else
+            {
+                if (normal.Length > 0) File.WriteAllBytes(Path.Combine(sources, "normal.bin"), normal.ToArray());
+                if (!zeroXa && fault != "missing xa") File.WriteAllBytes(xaPath, xa.ToArray());
+            }
+            var matches = imageSource
+                ? await service.MatchSourceImageAsync(inspection, donor, useHistoryDatabase: false)
+                : await service.MatchSourcesAsync(inspection, sources, recursive: false);
+            if (fault is "wrong xa" or "wrong normal" or "missing xa")
+            {
+                Assert.Equal(fault == "wrong normal" ? "SYSTEM_AREA.XA" : "SYSTEM_AREA", Assert.Single(matches).Key);
+                Assert.Equal(1, SkeletonResurrectionService.CountMissingRequired(inspection, matches));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    service.ResurrectAsync(inspection, matches, output, allowMissing: false));
+                Assert.False(File.Exists(output));
+                return;
+            }
+            Assert.Equal(0, SkeletonResurrectionService.CountMissingRequired(inspection, matches));
+            if (fault is "changed" or "changed form")
+            {
+                if (fault == "changed form")
+                {
+                    erased[18] ^= 32;
+                    erased[22] ^= 32;
+                    File.WriteAllBytes(skeleton, erased);
+                }
+                else
+                    File.WriteAllBytes(xaPath, new byte[xa.Length]);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    service.ResurrectAsync(inspection, matches, output, allowMissing: false));
+                Assert.False(File.Exists(output));
+                return;
+            }
+            await service.ResurrectAsync(inspection, matches, output, allowMissing: false);
+            Assert.Equal(expected, File.ReadAllBytes(output));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
