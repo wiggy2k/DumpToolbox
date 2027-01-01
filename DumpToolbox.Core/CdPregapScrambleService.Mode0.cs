@@ -7,7 +7,7 @@ public sealed partial class CdPregapScrambleService
     private static Frame[] ParseMode0Layout(string? text, int count)
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
-        var tokens = text.ToUpperInvariant().Split([' ', ',', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        var tokens = text.ToUpperInvariant().Split(new char[] { ' ', ',', '\t' }, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length == 0 || tokens.Length > count)
             throw new ArgumentException($"Specify between 1 and {count} Mode 0 pregap sectors.");
         return tokens.Select(token => token switch
